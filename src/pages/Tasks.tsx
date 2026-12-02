@@ -609,6 +609,8 @@ function AuditCounterModal({
   // Camera Barcode Scanner State
   const [showCameraScanner, setShowCameraScanner] = useState(false);
 
+  const FOCUS_QTY_STORAGE_KEY = "inventory_focus_qty_after_scan";
+
   // Search & input state
   const [query, setQuery] = useState("");
   const [searchResults, setSearchResults] = useState<any[]>([]);
@@ -618,7 +620,15 @@ function AuditCounterModal({
   const [selectedQtyPerUnit, setSelectedQtyPerUnit] = useState<number>(1);
   const [selectedBarcodeScanned, setSelectedBarcodeScanned] = useState<string>("");
   const [matchedPackagingHint, setMatchedPackagingHint] = useState<string | null>(null);
-  const [entryQty, setEntryQty] = useState<number>(1);
+  const [entryQtyText, setEntryQtyText] = useState<string>("1");
+  const [focusQtyAfterScan, setFocusQtyAfterScan] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem(FOCUS_QTY_STORAGE_KEY) === "true";
+    } catch {
+      return false;
+    }
+  });
+  const [resolvingBarcode, setResolvingBarcode] = useState(false);
   const [condition, setCondition] = useState<"NORMAL" | "DAMAGED">("NORMAL");
   const [photoUrl, setPhotoUrl] = useState<string>("");
   const [notes, setNotes] = useState<string>("");
@@ -679,6 +689,45 @@ function AuditCounterModal({
   const [pendingPhotoBarcodeUrl, setPendingPhotoBarcodeUrl] = useState("");
 
   const inputRef = React.useRef<HTMLInputElement>(null);
+  const qtyInputRef = React.useRef<HTMLInputElement>(null);
+
+  function normalizeQtyText(raw: string): string {
+    const western = raw
+      .replace(/[٠-٩]/g, (d) => String("٠١٢٣٤٥٦٧٨٩".indexOf(d)))
+      .replace(/[٫,]/g, ".");
+    const cleaned = western.replace(/[^0-9.]/g, "");
+    const parts = cleaned.split(".");
+    return parts.length > 2 ? `${parts[0]}.${parts.slice(1).join("")}` : cleaned;
+  }
+
+  const parsedEntryQty = React.useMemo(() => {
+    const trimmed = entryQtyText.trim();
+    if (!trimmed) return 1;
+    const n = Number(trimmed);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  }, [entryQtyText]);
+
+  function focusAndSelectQty() {
+    setEntryQtyText("1");
+    requestAnimationFrame(() => {
+      setTimeout(() => {
+        if (qtyInputRef.current) {
+          qtyInputRef.current.focus();
+          qtyInputRef.current.select();
+        }
+      }, 20);
+    });
+  }
+
+  function toggleFocusQtyAfterScan(checked: boolean) {
+    setFocusQtyAfterScan(checked);
+    try {
+      localStorage.setItem(FOCUS_QTY_STORAGE_KEY, String(checked));
+    } catch {
+      // ignore storage quota errors
+    }
+    setTimeout(() => inputRef.current?.focus(), 20);
+  }
 
   function applySelectedItem(item: any, rawQuery?: string) {
     setSelectedItem(item);
@@ -711,7 +760,7 @@ function AuditCounterModal({
     setPendingCategory("");
     setPendingAccountNo("");
     setPendingUnitName("قطعة");
-    setPendingQty(entryQty || 1);
+    setPendingQty(parsedEntryQty > 0 ? parsedEntryQty : 1);
     setPendingPhotoUrl("");
     setPendingPhotoBarcodeUrl("");
     setShowPendingForm(true);
@@ -826,77 +875,125 @@ function AuditCounterModal({
     return () => clearTimeout(timer);
   }, [query]);
 
-  // Handle Enter key for fast scanning or name entry
-  async function handleFormSubmit(e: React.FormEvent) {
-    e.preventDefault();
+  async function resolveItemForQuery(cleanQuery: string): Promise<{
+    item: any;
+    unitName: string;
+    qtyPerUnit: number;
+    barcodeScanned: string;
+  } | null> {
+    if (selectedItem) {
+      return {
+        item: selectedItem,
+        unitName: selectedUnitName || selectedItem.units?.[0]?.unitName || "قطعة",
+        qtyPerUnit: Number(selectedQtyPerUnit || selectedItem.units?.[0]?.qtyPerUnit || 1),
+        barcodeScanned: selectedBarcodeScanned || selectedItem.barcode,
+      };
+    }
+
+    let targetItem: any = null;
+    const exactFromDropdown = searchResults.find(
+      (it: any) =>
+        it.barcode === cleanQuery ||
+        it.matchedUnit?.barcode === cleanQuery ||
+        it.units?.some((u: any) => u.barcode === cleanQuery)
+    );
+    if (exactFromDropdown) {
+      targetItem = exactFromDropdown;
+    } else if (typeof navigator !== "undefined" && !navigator.onLine) {
+      targetItem = lookupCachedBarcode(cleanQuery) || searchResults[0] || null;
+    } else {
+      try {
+        targetItem = await api.getBarcodeItem(cleanQuery);
+      } catch (err: any) {
+        const msg = String(err?.message || "").toLowerCase();
+        if (!msg.includes("not found") && !msg.includes("404")) {
+          targetItem = lookupCachedBarcode(cleanQuery);
+        } else {
+          targetItem = null;
+        }
+      }
+    }
+
+    if (!targetItem) return null;
+
+    const matchedUnit =
+      targetItem.matchedUnit ||
+      targetItem.units?.find((u: any) => u.barcode && u.barcode === cleanQuery) ||
+      null;
+    const baseUnit = targetItem.units?.find((u: any) => u.isBase) || targetItem.units?.[0];
+    const chosen = matchedUnit || baseUnit;
+    return {
+      item: targetItem,
+      unitName: chosen?.unitName || "قطعة",
+      qtyPerUnit: Number(chosen?.qtyPerUnit) || 1,
+      barcodeScanned: matchedUnit?.barcode || targetItem.barcode || cleanQuery,
+    };
+  }
+
+  async function handleBarcodeInputKeyDown(e: React.KeyboardEvent<HTMLInputElement>) {
+    if (e.key !== "Enter" || !focusQtyAfterScan) return;
     const cleanQuery = query.trim();
     if (!cleanQuery) return;
+    e.preventDefault();
+    if (resolvingBarcode || savingScan) return;
+
+    setMessage(null);
+    setResolvingBarcode(true);
+    try {
+      const resolved = await resolveItemForQuery(cleanQuery);
+      if (!resolved) {
+        playErrorBeep();
+        openUnknownItemForm(cleanQuery);
+        return;
+      }
+      applySelectedItem(resolved.item, cleanQuery);
+      setSearchResults([]);
+      focusAndSelectQty();
+    } catch (err: any) {
+      setMessage({ type: "error", text: "تعذر البحث عن الباركود: " + (err?.message || "") });
+    } finally {
+      setResolvingBarcode(false);
+    }
+  }
+
+  // Handle Enter key for fast scanning or name entry
+  async function handleFormSubmit(e?: React.FormEvent) {
+    e?.preventDefault();
+    const cleanQuery = query.trim();
+    if (!cleanQuery || savingScan || resolvingBarcode) return;
+
+    if (parsedEntryQty <= 0) {
+      setMessage({ type: "error", text: "يرجى إدخال كمية صالحة أكبر من صفر." });
+      qtyInputRef.current?.focus();
+      qtyInputRef.current?.select();
+      return;
+    }
 
     setMessage(null);
     setSavingScan(true);
 
     try {
-      let targetItem = selectedItem;
-      let resolvedUnitName = selectedUnitName;
-      let resolvedQtyPerUnit = selectedQtyPerUnit;
-      let resolvedBarcode = selectedBarcodeScanned;
-
-      if (!targetItem) {
-        const exactFromDropdown = searchResults.find(
-          (it: any) =>
-            it.barcode === cleanQuery ||
-            it.matchedUnit?.barcode === cleanQuery ||
-            it.units?.some((u: any) => u.barcode === cleanQuery)
-        );
-        if (exactFromDropdown) {
-          targetItem = exactFromDropdown;
-        } else if (typeof navigator !== "undefined" && !navigator.onLine) {
-          targetItem = lookupCachedBarcode(cleanQuery) || searchResults[0] || null;
-        } else {
-          try {
-            targetItem = await api.getBarcodeItem(cleanQuery);
-          } catch (err: any) {
-            const msg = String(err?.message || "").toLowerCase();
-            if (!msg.includes("not found") && !msg.includes("404")) {
-              targetItem = lookupCachedBarcode(cleanQuery);
-            } else {
-              targetItem = null;
-            }
-          }
-        }
-
-        if (targetItem) {
-          const matchedUnit =
-            targetItem.matchedUnit ||
-            targetItem.units?.find((u: any) => u.barcode && u.barcode === cleanQuery) ||
-            null;
-          const baseUnit = targetItem.units?.find((u: any) => u.isBase) || targetItem.units?.[0];
-          const chosen = matchedUnit || baseUnit;
-          resolvedUnitName = chosen?.unitName || "قطعة";
-          resolvedQtyPerUnit = Number(chosen?.qtyPerUnit) || 1;
-          resolvedBarcode = matchedUnit?.barcode || targetItem.barcode || cleanQuery;
-        }
-      }
-
-      if (!targetItem) {
+      const resolved = await resolveItemForQuery(cleanQuery);
+      if (!resolved) {
         playErrorBeep();
         openUnknownItemForm(cleanQuery);
         setSavingScan(false);
         return;
       }
 
-      const unitName = resolvedUnitName || targetItem.units?.[0]?.unitName || "قطعة";
-      const qtyPerUnit = Number(resolvedQtyPerUnit || targetItem.units?.[0]?.qtyPerUnit || 1);
+      const targetItem = resolved.item;
+      const unitName = resolved.unitName;
+      const qtyPerUnit = resolved.qtyPerUnit;
       const locationLabel = activeLocation || assignedTaskShelves[0] || "رف 1";
 
       const scanPayload = {
         taskId: task.id,
         itemId: targetItem.id,
         itemName: targetItem.name,
-        barcodeScanned: resolvedBarcode || targetItem.barcode,
+        barcodeScanned: resolved.barcodeScanned || targetItem.barcode,
         locationLabel,
         unitName,
-        qtyInUnit: Number(entryQty || 1),
+        qtyInUnit: parsedEntryQty,
         qtyPerUnit,
         condition,
         photoUrl: photoUrl.trim() || undefined,
@@ -931,7 +1028,7 @@ function AuditCounterModal({
         type: "success",
         text: savedOffline
           ? `تم حفظ قراءة (${targetItem.name}) محلياً لعدم توفر اتصال — ستتم المزامنة تلقائياً`
-          : `تمت إضافة: ${targetItem.name} (${entryQty} ${unitName}${qtyPerUnit > 1 ? ` = ${Number(entryQty) * qtyPerUnit} أساسية` : ""}) في [${locationLabel}]`,
+          : `تمت إضافة: ${targetItem.name} (${parsedEntryQty} ${unitName}${qtyPerUnit > 1 ? ` = ${parsedEntryQty * qtyPerUnit} أساسية` : ""}) في [${locationLabel}]`,
       });
 
       setQuery("");
@@ -939,7 +1036,7 @@ function AuditCounterModal({
       setSelectedItem(null);
       setSelectedBarcodeScanned("");
       setMatchedPackagingHint(null);
-      setEntryQty(1);
+      setEntryQtyText("1");
       setPhotoUrl("");
       setNotes("");
       if (!savedOffline) {
@@ -947,7 +1044,7 @@ function AuditCounterModal({
         onScanDone();
       }
 
-      setTimeout(() => inputRef.current?.focus(), 100);
+      setTimeout(() => inputRef.current?.focus(), 60);
     } catch (err: any) {
       setMessage({ type: "error", text: "فشل حفظ قراءة الجرد: " + (err.message || "") });
     } finally {
@@ -1279,6 +1376,24 @@ function AuditCounterModal({
         {/* Fast Ergonomic Scan & Search Entry Section (Compact layout for mobile) */}
         <div className="bg-white p-3 md:p-5 rounded-sm border border-graphite/20 shadow-md">
           <form onSubmit={handleFormSubmit} className="space-y-2.5">
+            {/* Scanner Mode Toggle: Move to Quantity (1) vs Instant Save */}
+            <div className="flex flex-wrap items-center justify-between gap-2 pb-1.5 border-b border-graphite/10">
+              <label className="inline-flex items-center gap-2 text-xs font-semibold text-ink cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={focusQtyAfterScan}
+                  onChange={(e) => toggleFocusQtyAfterScan(e.target.checked)}
+                  className="w-4 h-4 rounded-xs accent-signal cursor-pointer"
+                />
+                <span>الانتقال لخانة الكمية (1) بعد إدخال الباركود ثم Enter للتخزين</span>
+              </label>
+              {focusQtyAfterScan && (
+                <span className="text-[11px] font-medium text-signal">
+                  {resolvingBarcode ? "جارٍ قراءة الصنف..." : "امسح الباركود ↵ عدّل الكمية ↵ تخزين"}
+                </span>
+              )}
+            </div>
+
             {/* Primary Entry Row: Barcode & Camera Scan & Immediate Save Button */}
             <div className="flex items-stretch gap-1.5 md:gap-2">
               <div className="relative flex-1">
@@ -1289,7 +1404,15 @@ function AuditCounterModal({
                   placeholder="امسح الباركود أو باركود التعبئة أو اكتب اسم المادة..."
                   className="w-full border-2 border-graphite/30 rounded-sm px-2.5 py-1.5 md:px-3 md:py-2 text-xs md:text-base font-mono font-bold focus:border-signal focus:outline-none bg-paper/30"
                   value={query}
-                  onChange={(e) => setQuery(e.target.value)}
+                  onChange={(e) => {
+                    setQuery(e.target.value);
+                    if (selectedItem) {
+                      setSelectedItem(null);
+                      setMatchedPackagingHint(null);
+                      setSelectedBarcodeScanned("");
+                    }
+                  }}
+                  onKeyDown={handleBarcodeInputKeyDown}
                 />
 
                 {/* Autocomplete Dropdown Menu */}
@@ -1301,6 +1424,10 @@ function AuditCounterModal({
                         onClick={() => {
                           setQuery(item.name);
                           applySelectedItem(item, query.trim());
+                          setSearchResults([]);
+                          if (focusQtyAfterScan) {
+                            focusAndSelectQty();
+                          }
                         }}
                         className="p-2.5 hover:bg-signal/5 cursor-pointer flex items-center justify-between text-xs"
                       >
@@ -1338,7 +1465,7 @@ function AuditCounterModal({
               {/* Immediate Save Button right next to search for no scrolling */}
               <button
                 type="submit"
-                disabled={savingScan || !query.trim()}
+                disabled={savingScan || resolvingBarcode || !query.trim()}
                 className="bg-signal text-paper px-3 md:px-8 py-1.5 rounded-sm text-xs md:text-base font-bold hover:bg-ink transition-colors disabled:opacity-40 cursor-pointer shadow-md flex items-center justify-center gap-1 whitespace-nowrap shrink-0"
               >
                 <span>💾</span>
@@ -1370,13 +1497,27 @@ function AuditCounterModal({
               <div>
                 <label className="block text-[10px] font-bold text-graphite/70 mb-0.5">الكمية</label>
                 <input
-                  type="number"
-                  step="any"
-                  min="0.01"
+                  ref={qtyInputRef}
+                  type="text"
+                  inputMode="decimal"
+                  dir="ltr"
+                  enterKeyHint="done"
                   required
-                  className="w-full border border-graphite/30 rounded-sm px-2 py-1 text-sm font-mono font-bold text-signal text-center focus:border-signal bg-white"
-                  value={entryQty}
-                  onChange={(e) => setEntryQty(parseFloat(e.target.value) || 1)}
+                  className={`w-full border rounded-sm px-2 py-1 text-sm font-mono font-bold text-signal text-center focus:border-signal focus:outline-none bg-white ${
+                    focusQtyAfterScan && selectedItem ? "border-signal ring-2 ring-signal/25" : "border-graphite/30"
+                  }`}
+                  value={entryQtyText}
+                  onFocus={(e) => {
+                    const el = e.currentTarget;
+                    requestAnimationFrame(() => el.select());
+                  }}
+                  onChange={(e) => setEntryQtyText(normalizeQtyText(e.target.value))}
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") {
+                      e.preventDefault();
+                      void handleFormSubmit(e);
+                    }
+                  }}
                 />
               </div>
 
@@ -1460,7 +1601,7 @@ function AuditCounterModal({
                   <span>تم اختيار: {selectedItem.name} ({selectedItem.barcode})</span>
                   {selectedQtyPerUnit > 1 && (
                     <span className="bg-white/80 text-ink px-2 py-0.5 rounded-xs font-mono text-[11px]">
-                      = {(Number(entryQty || 1) * Number(selectedQtyPerUnit || 1)).toLocaleString("en-US")} بالوحدة الأساسية
+                      = {((parsedEntryQty || 1) * Number(selectedQtyPerUnit || 1)).toLocaleString("en-US")} بالوحدة الأساسية
                     </span>
                   )}
                   {matchedPackagingHint && (
