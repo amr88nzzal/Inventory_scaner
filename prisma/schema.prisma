@@ -106,7 +106,7 @@ model Item {
   photoUrl    String?
   systemQty   Float      @default(0) // current theoretical/system balance (base unit)
   // per-item custom recount tolerance override (percentage, e.g. 5.0). Null = use company default.
-  recountTolerancePct Decimal? @db.Decimal(5, 2)
+  recountTolerancePct Decimal? @db.Decimal(10, 2)
 
   units       ItemUnit[]
   auditRecords AuditRecord[]
@@ -129,7 +129,7 @@ model AuditTask {
   blindCount   Boolean    @default(false) // hide system qty from employee during counting
   locationScope String?    // optional field: specific shelves or areas (e.g. "رف 1, رف 2")
   showVarianceAtEnd Boolean @default(true) // admin-configurable
-  generalRecountTolerancePct Decimal? @db.Decimal(5, 2) // overrides company default for this task
+  generalRecountTolerancePct Decimal? @db.Decimal(10, 2) // overrides company default for this task
   aggregateAcrossLocations Boolean @default(true) // true = sum same item across locations, false = keep sequential entries
   createdAt    DateTime   @default(now())
 

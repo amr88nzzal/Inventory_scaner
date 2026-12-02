@@ -139,6 +139,9 @@ async function startServer() {
       } else if (err.code === "P2003") {
         statusCode = 400;
         message = "لا يمكن إتمام العملية لرجوع بيانات مرتبطة بسجلات أخرى";
+      } else if (err.code === "P2020") {
+        statusCode = 400;
+        message = "القيمة الرقمية المدخلة تتجاوز الحد المسموح به في قاعدة البيانات";
       } else if (err.code === "P2024") {
         statusCode = 503;
         message = "خادم قاعدة البيانات مشغول حالياً بسبب ضغط الطلبات، يرجى إعادة المحاولة";
@@ -147,6 +150,10 @@ async function startServer() {
         message = `خطأ في قاعدة البيانات (${err.code})`;
       }
       console.error(`Prisma Error [${err.code}]:`, message);
+    } else if (typeof message === "string" && (message.includes("numeric field overflow") || message.includes('"22003"'))) {
+      statusCode = 400;
+      message = "القيمة الرقمية المدخلة تتجاوز الحد المسموح به في قاعدة البيانات";
+      console.error("Numeric Overflow Error:", err?.message);
     } else {
       console.error("Express API Error:", message);
     }

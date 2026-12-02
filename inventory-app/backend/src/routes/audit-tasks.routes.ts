@@ -1,4 +1,5 @@
 import { Router } from "express";
+import { TaskStatus } from "@prisma/client";
 import { z } from "zod";
 import { prisma } from "../prisma";
 import { requireAuth, requireRole, assertWarehouseScope } from "../middleware/auth";
@@ -8,16 +9,22 @@ const router = Router();
 router.use(requireAuth);
 
 const createTaskSchema = z.object({
-  warehouseId: z.string(),
-  taskNumber: z.string(),
-  assigneeUserIds: z.array(z.string()).min(1),
+  warehouseId: z.string().min(1),
+  taskNumber: z.string().trim().min(1, "رقم المهمة مطلوب"),
+  assigneeUserIds: z.array(z.string()).min(1, "يجب اختيار موظف واحد على الأقل"),
   scopeType: z.enum(["ALL", "CATEGORY", "SUPPLIER", "ITEM_LIST"]),
   scopeValue: z.string().optional(),
   locationScope: z.string().optional(),
-  startTime: z.string().datetime(),
+  startTime: z.string().datetime({ message: "وقت البدء غير صالح" }),
   blindCount: z.boolean().default(false),
   showVarianceAtEnd: z.boolean().default(true),
-  generalRecountTolerancePct: z.number().optional(),
+  generalRecountTolerancePct: z
+    .number()
+    .finite("نسبة التفاوت غير صالحة")
+    .min(0, "نسبة التفاوت يجب أن تكون 0 أو أكثر")
+    .max(99999999, "نسبة التفاوت تتجاوز الحد المسموح (99,999,999)")
+    .nullable()
+    .optional(),
   aggregateAcrossLocations: z.boolean().default(true),
 });
 
@@ -25,38 +32,66 @@ const createTaskSchema = z.object({
 // warehouse and a set of items (all / category / supplier / explicit list).
 router.post("/", requireRole("ADMIN"), async (req, res) => {
   const parsed = createTaskSchema.safeParse(req.body);
-  if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
+  if (!parsed.success) {
+    const firstIssue = parsed.error.issues[0]?.message || "البيانات المدخلة غير صالحة";
+    return res.status(400).json({ error: firstIssue, details: parsed.error.flatten() });
+  }
   const data = parsed.data;
+  const companyId = req.auth!.companyId;
 
-  const task = await prisma.auditTask.create({
-    data: {
-      companyId: req.auth!.companyId,
-      warehouseId: data.warehouseId,
-      taskNumber: data.taskNumber,
-      scopeType: data.scopeType,
-      scopeValue: data.scopeValue,
-      locationScope: data.locationScope,
-      startTime: new Date(data.startTime),
-      blindCount: data.blindCount,
-      showVarianceAtEnd: data.showVarianceAtEnd,
-      generalRecountTolerancePct: data.generalRecountTolerancePct,
-      aggregateAcrossLocations: data.aggregateAcrossLocations,
-      assignees: { create: data.assigneeUserIds.map((userId) => ({ userId })) },
-    },
-    include: { assignees: true },
+  const warehouse = await prisma.warehouse.findFirst({
+    where: { id: data.warehouseId, companyId },
   });
+  if (!warehouse) {
+    return res.status(400).json({ error: "المستودع المحدد غير موجود" });
+  }
 
-  // Notify every assigned employee immediately with the task details, as
-  // specified: "يصل للموظف اشعار بهذه المهمة الجديدة مع كافة التفاصيل".
-  const warehouse = await prisma.warehouse.findUnique({ where: { id: data.warehouseId } });
-  await notifyUsers(
-    data.assigneeUserIds,
-    "مهمة جرد جديدة",
-    `تم إسناد مهمة جرد جديدة لك: ${data.taskNumber} في ${warehouse?.name ?? "المستودع"}`,
-    { taskId: task.id, taskNumber: data.taskNumber }
-  );
+  const uniqueAssignees = Array.from(new Set(data.assigneeUserIds));
+  const validUsers = await prisma.user.findMany({
+    where: { id: { in: uniqueAssignees }, companyId, active: true },
+    select: { id: true },
+  });
+  if (validUsers.length !== uniqueAssignees.length) {
+    return res.status(400).json({ error: "أحد الموظفين المحددين غير موجود أو غير نشط" });
+  }
 
-  res.status(201).json(task);
+  try {
+    const task = await prisma.auditTask.create({
+      data: {
+        companyId,
+        warehouseId: warehouse.id,
+        taskNumber: data.taskNumber,
+        scopeType: data.scopeType,
+        scopeValue: data.scopeValue,
+        locationScope: data.locationScope,
+        startTime: new Date(data.startTime),
+        blindCount: data.blindCount,
+        showVarianceAtEnd: data.showVarianceAtEnd,
+        generalRecountTolerancePct:
+          data.generalRecountTolerancePct === null || data.generalRecountTolerancePct === undefined
+            ? undefined
+            : Math.round(data.generalRecountTolerancePct * 100) / 100,
+        aggregateAcrossLocations: data.aggregateAcrossLocations,
+        assignees: { create: uniqueAssignees.map((userId) => ({ userId })) },
+      },
+      include: { assignees: true },
+    });
+
+    // Notify every assigned employee immediately with the task details
+    await notifyUsers(
+      uniqueAssignees,
+      "مهمة جرد جديدة",
+      `تم إسناد مهمة جرد جديدة لك: ${data.taskNumber} في ${warehouse.name}`,
+      { taskId: task.id, taskNumber: data.taskNumber }
+    );
+
+    res.status(201).json(task);
+  } catch (err: any) {
+    if (err?.code === "P2002") {
+      return res.status(409).json({ error: "رقم المهمة مستخدم مسبقاً، يرجى اختيار رقم آخر" });
+    }
+    throw err;
+  }
 });
 
 // Admin: list every audit task in the company (for the dashboard).
@@ -72,7 +107,10 @@ router.get("/", requireRole("ADMIN"), async (req, res) => {
 // Employee: list tasks assigned to me.
 router.get("/mine", async (req, res) => {
   const tasks = await prisma.auditTask.findMany({
-    where: { assignees: { some: { userId: req.auth!.userId } } },
+    where: {
+      companyId: req.auth!.companyId,
+      assignees: { some: { userId: req.auth!.userId } },
+    },
     include: { warehouse: { include: { locations: true } } },
     orderBy: { startTime: "desc" },
   });
@@ -80,8 +118,8 @@ router.get("/mine", async (req, res) => {
 });
 
 router.get("/:id", async (req, res) => {
-  const task = await prisma.auditTask.findUnique({
-    where: { id: req.params.id },
+  const task = await prisma.auditTask.findFirst({
+    where: { id: req.params.id, companyId: req.auth!.companyId },
     include: { warehouse: { include: { locations: true } }, assignees: true },
   });
   if (!task) return res.status(404).json({ error: "not found" });
@@ -91,19 +129,31 @@ router.get("/:id", async (req, res) => {
   res.json(task);
 });
 
-// Update task status (e.g., IN_PROGRESS, PENDING_REVIEW, COMPLETED)
+const updateStatusSchema = z.object({
+  status: z.nativeEnum(TaskStatus),
+});
+
+// Update task status (e.g., IN_PROGRESS, PENDING_REVIEW, APPROVED)
 router.patch("/:id/status", async (req, res) => {
-  const { status } = req.body;
-  if (!status) return res.status(400).json({ error: "Status required" });
-  try {
-    const updated = await prisma.auditTask.update({
-      where: { id: req.params.id },
-      data: { status },
-    });
-    res.json(updated);
-  } catch (err: any) {
-    res.status(500).json({ error: err.message });
+  const parsed = updateStatusSchema.safeParse(req.body);
+  if (!parsed.success) return res.status(400).json({ error: "حالة المهمة غير صالحة" });
+
+  const existing = await prisma.auditTask.findFirst({
+    where: { id: req.params.id, companyId: req.auth!.companyId },
+    include: { assignees: { select: { userId: true } } },
+  });
+  if (!existing) return res.status(404).json({ error: "المهمة غير موجودة" });
+
+  if (req.auth!.role !== "ADMIN") {
+    const isAssigned = existing.assignees.some((a) => a.userId === req.auth!.userId);
+    if (!isAssigned) return res.status(403).json({ error: "غير مصرح بتعديل هذه المهمة" });
   }
+
+  const updated = await prisma.auditTask.update({
+    where: { id: existing.id },
+    data: { status: parsed.data.status },
+  });
+  res.json(updated);
 });
 
 export default router;

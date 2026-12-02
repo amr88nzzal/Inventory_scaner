@@ -221,10 +221,11 @@ function TaskForm({
     startTime: "",
     blindCount: false,
     showVarianceAtEnd: true,
-    generalRecountTolerancePct: 10,
+    generalRecountTolerancePct: "10",
     aggregateAcrossLocations: true,
   });
   const [saving, setSaving] = useState(false);
+  const [error, setError] = useState<string | null>(null);
   const [showLocationsDropdown, setShowLocationsDropdown] = useState(false);
 
   // Compute unique suppliers and categories loaded from items
@@ -240,10 +241,31 @@ function TaskForm({
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
+    setError(null);
+
+    const parsedStartTime = new Date(form.startTime);
+    if (!form.startTime || Number.isNaN(parsedStartTime.getTime())) {
+      setError("يرجى إدخال وقت بدء صالح.");
+      return;
+    }
+
+    const rawTolerance = String(form.generalRecountTolerancePct).trim();
+    const parsedTolerance = rawTolerance === "" ? undefined : Number(rawTolerance);
+    if (parsedTolerance !== undefined && (!Number.isFinite(parsedTolerance) || parsedTolerance < 0 || parsedTolerance > 99999999)) {
+      setError("نسبة التفاوت العامة يجب أن تكون بين 0 و 99,999,999.");
+      return;
+    }
+
     setSaving(true);
     try {
-      await api.createTask({ ...form, startTime: new Date(form.startTime).toISOString() });
+      await api.createTask({
+        ...form,
+        generalRecountTolerancePct: parsedTolerance,
+        startTime: parsedStartTime.toISOString(),
+      });
       onCreated();
+    } catch (err: any) {
+      setError(err?.message || "حدث خطأ أثناء إسناد المهمة.");
     } finally {
       setSaving(false);
     }
@@ -251,6 +273,11 @@ function TaskForm({
 
   return (
     <form onSubmit={handleSubmit} className="border border-graphite/15 rounded-sm bg-white p-5 mb-8">
+      {error && (
+        <div className="mb-4 text-xs text-warn bg-warn/10 border border-warn/30 rounded-sm px-3 py-2 font-semibold">
+          {error}
+        </div>
+      )}
       <div className="grid grid-cols-2 gap-4">
         <div>
           <label className="block text-xs text-graphite/60 mb-1 font-bold">رقم المهمة</label>
@@ -436,9 +463,12 @@ function TaskForm({
           <label className="block text-xs text-graphite/60 mb-1 font-bold">نسبة تفاوت إعادة العد العامة (%)</label>
           <input
             type="number"
+            min={0}
+            max={99999999}
+            step="any"
             className="w-full border border-graphite/20 rounded-sm px-3 py-2 text-sm mb-3 font-mono"
             value={form.generalRecountTolerancePct}
-            onChange={(e) => setForm({ ...form, generalRecountTolerancePct: Number(e.target.value) })}
+            onChange={(e) => setForm({ ...form, generalRecountTolerancePct: e.target.value })}
           />
         </div>
       </div>

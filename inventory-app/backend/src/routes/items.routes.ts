@@ -1,5 +1,7 @@
+import fs from "fs";
 import { Router } from "express";
 import multer from "multer";
+import iconv from "iconv-lite";
 import { parse } from "csv-parse/sync";
 import { z } from "zod";
 import { prisma } from "../prisma";
@@ -8,6 +10,31 @@ import { requireAuth, requireRole } from "../middleware/auth";
 const router = Router();
 router.use(requireAuth);
 const upload = multer({ dest: process.env.UPLOAD_DIR || "./uploads" });
+
+function decodeCsvBuffer(content: Buffer): string {
+  if (content.length >= 3 && content[0] === 0xef && content[1] === 0xbb && content[2] === 0xbf) {
+    return content.subarray(3).toString("utf8");
+  }
+  if (content.length >= 2 && content[0] === 0xff && content[1] === 0xfe) {
+    return iconv.decode(content, "utf16le").replace(/^\uFEFF/, "");
+  }
+  if (content.length >= 2 && content[0] === 0xfe && content[1] === 0xff) {
+    return iconv.decode(content, "utf16be").replace(/^\uFEFF/, "");
+  }
+
+  try {
+    const strictUtf8 = new TextDecoder("utf-8", { fatal: true }).decode(content);
+    if (!strictUtf8.includes("\uFFFD")) {
+      return strictUtf8.replace(/^\uFEFF/, "");
+    }
+  } catch {
+    // Not valid UTF-8 — fall back to Windows-1256 Arabic encoding
+  }
+
+  return iconv.decode(content, "win1256").replace(/^\uFEFF/, "");
+}
+
+const warehouseSelect = { select: { id: true, name: true } } as const;
 
 router.get("/count", async (req, res) => {
   const count = await prisma.item.count({
@@ -19,7 +46,7 @@ router.get("/count", async (req, res) => {
 router.get("/", async (req, res) => {
   const items = await prisma.item.findMany({
     where: { companyId: req.auth!.companyId },
-    include: { units: true },
+    include: { units: true, warehouse: warehouseSelect },
   });
   res.json(items);
 });
@@ -36,7 +63,7 @@ router.get("/search", async (req, res) => {
         { itemCode: { contains: q } },
       ],
     },
-    include: { units: true },
+    include: { units: true, warehouse: warehouseSelect },
     take: 15,
   });
   res.json(items);
@@ -45,7 +72,7 @@ router.get("/search", async (req, res) => {
 router.get("/barcode/:barcode", async (req, res) => {
   const item = await prisma.item.findUnique({
     where: { companyId_barcode: { companyId: req.auth!.companyId, barcode: req.params.barcode } },
-    include: { units: true },
+    include: { units: true, warehouse: warehouseSelect },
   });
   if (!item) return res.status(404).json({ error: "not found" });
   res.json(item);
@@ -65,7 +92,7 @@ const createItemSchema = z.object({
   category: z.string().optional(),
   warehouseId: z.string().optional(),
   systemQty: z.number().default(0),
-  recountTolerancePct: z.number().optional(), // per-item override
+  recountTolerancePct: z.number().finite().min(0).max(99999999).optional(), // per-item override
   units: z.array(unitSchema).min(1), // must include at least the base unit
 });
 
@@ -73,10 +100,20 @@ router.post("/", requireRole("ADMIN"), async (req, res) => {
   const parsed = createItemSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
   const data = parsed.data;
+  const companyId = req.auth!.companyId;
+
+  if (data.warehouseId) {
+    const wh = await prisma.warehouse.findFirst({
+      where: { id: data.warehouseId, companyId },
+      select: { id: true },
+    });
+    if (!wh) return res.status(400).json({ error: "invalid warehouseId" });
+  }
 
   const item = await prisma.item.create({
     data: {
-      companyId: req.auth!.companyId,
+      companyId,
+      warehouseId: data.warehouseId || null,
       barcode: data.barcode,
       name: data.name,
       price: data.price,
@@ -86,69 +123,93 @@ router.post("/", requireRole("ADMIN"), async (req, res) => {
       recountTolerancePct: data.recountTolerancePct,
       units: { create: data.units },
     },
-    include: { units: true },
+    include: { units: true, warehouse: warehouseSelect },
   });
 
   res.status(201).json(item);
 });
 
-// Bulk import items from a CSV file. Supports auto delimiter detection and Windows-1256/CP1256 encoding.
+// Bulk import items from a CSV file. Supports UTF-8 (with or without BOM), UTF-16, and Windows-1256/CP1256 Arabic encoding.
 router.post("/import/csv", requireRole("ADMIN"), upload.single("file"), async (req, res) => {
   if (!req.file) return res.status(400).json({ error: "file is required" });
+  const companyId = req.auth!.companyId;
+  const uploadedPath = req.file.path;
 
   try {
-    const content = require("fs").readFileSync(req.file.path);
-    
-    // Automatic encoding detection (UTF-8 vs Windows-1256 Arabic)
-    let text = "";
-    const utf8Str = content.toString("utf8");
-    const replacementCount = (utf8Str.match(/\uFFFD/g) || []).length;
-    
-    if (replacementCount > 10 || utf8Str.includes("")) {
-      const iconv = require("iconv-lite");
-      text = iconv.decode(content, "win1256");
-    } else {
-      text = utf8Str;
+    const rawWarehouseId = req.body?.warehouseId || req.query?.warehouseId;
+    const selectedWarehouseId = typeof rawWarehouseId === "string" && rawWarehouseId.trim() !== ""
+      ? rawWarehouseId.trim()
+      : null;
+
+    if (selectedWarehouseId) {
+      const wh = await prisma.warehouse.findFirst({
+        where: { id: selectedWarehouseId, companyId },
+        select: { id: true },
+      });
+      if (!wh) {
+        return res.status(400).json({ error: "المستودع المحدد غير موجود" });
+      }
     }
 
-    // Split text into lines
-    const lines = text.split(/\r?\n/).map(line => line.trim()).filter(line => line !== "");
-    if (lines.length === 0) {
+    const content = await fs.promises.readFile(uploadedPath);
+    const text = decodeCsvBuffer(content);
+
+    const firstNonEmptyLine = text.split(/\r?\n/).find((line) => line.trim() !== "");
+    if (!firstNonEmptyLine) {
       return res.status(400).json({ error: "The uploaded file is empty" });
     }
 
-    // Delimiter detection (semicolon, comma, or tab)
-    const firstLine = lines[0];
+    // Delimiter detection (semicolon, tab, or comma)
     let delimiter = ",";
-    if (firstLine.includes(";")) delimiter = ";";
-    else if (firstLine.includes("\t")) delimiter = "\t";
+    if (firstNonEmptyLine.includes(";")) delimiter = ";";
+    else if (firstNonEmptyLine.includes("\t")) delimiter = "\t";
+
+    const rows = parse(text, {
+      delimiter,
+      trim: true,
+      skip_empty_lines: true,
+      relax_quotes: true,
+      relax_column_count: true,
+    }) as string[][];
+
+    if (rows.length === 0) {
+      return res.status(400).json({ error: "The uploaded file is empty" });
+    }
+
+    interface ParsedItemRow {
+      barcode: string;
+      name: string;
+      supplier?: string;
+      category?: string;
+      systemQty: number;
+      baseUnitName: string;
+      itemCode?: string;
+    }
 
     const results: { barcode: string; status: "created" | "skipped"; reason?: string }[] = [];
+    const candidateRows: ParsedItemRow[] = [];
+    const seenBarcodesInFile = new Set<string>();
 
-    for (let i = 0; i < lines.length; i++) {
-      const line = lines[i];
-      const cols = line.split(delimiter).map(col => col.trim().replace(/^["']|["']$/g, ""));
-
+    for (let i = 0; i < rows.length; i++) {
+      const cols = rows[i].map((col) => String(col ?? "").trim());
       if (cols.length < 2) continue;
 
-      // Detect header row: if the first column is non-numeric, it is likely headers
+      // Detect header row: if the first column of the first row is non-numeric, it is likely headers
       const firstColIsNumeric = /^\d+$/.test(cols[0]);
       if (i === 0 && !firstColIsNumeric) {
-        continue; // Skip the header row
+        continue;
       }
 
       // Map columns by position dynamically:
-      // If we have 7 or more columns:
-      // cols[0] = Barcode, cols[1] = Name, cols[2] = Supplier, cols[3] = Category (الفئة), cols[4] = SystemQty, cols[5] = BaseUnitName, cols[6] = ItemCode (رمز المادة)
-      // If we have 6 columns:
-      // cols[0] = Barcode, cols[1] = Name, cols[2] = Supplier, cols[3] = SystemQty, cols[4] = BaseUnitName, cols[5] = ItemCode (رمز المادة)
+      // 7+ columns: Barcode | Name | Supplier | Category | SystemQty | BaseUnitName | ItemCode
+      // 6 columns:  Barcode | Name | Supplier | SystemQty | BaseUnitName | ItemCode
       const barcode = cols[0];
       const name = cols[1];
-      let supplier = undefined;
-      let category = undefined;
+      let supplier: string | undefined;
+      let category: string | undefined;
       let systemQty = 0;
       let baseUnitName = "قطعة";
-      let itemCode = undefined;
+      let itemCode: string | undefined;
 
       if (cols.length >= 7) {
         supplier = cols[2] || undefined;
@@ -168,34 +229,104 @@ router.post("/import/csv", requireRole("ADMIN"), upload.single("file"), async (r
         continue;
       }
 
-      // Check if item barcode already exists
-      const exists = await prisma.item.findUnique({
-        where: { companyId_barcode: { companyId: req.auth!.companyId, barcode } },
-      });
-
-      if (exists) {
-        results.push({ barcode, status: "skipped", reason: "already exists" });
+      if (seenBarcodesInFile.has(barcode)) {
+        results.push({ barcode, status: "skipped", reason: "duplicate barcode in file" });
         continue;
       }
+      seenBarcodesInFile.add(barcode);
 
-      const selectedWarehouseId = req.body?.warehouseId || req.query?.warehouseId || undefined;
-
-      const units = [{ unitName: baseUnitName, qtyPerUnit: 1, isBase: true }];
-
-      await prisma.item.create({
-        data: {
-          companyId: req.auth!.companyId,
-          barcode,
-          itemCode,
-          name,
-          supplier,
-          category,
-          systemQty,
-          units: { create: units },
-        },
+      candidateRows.push({
+        barcode,
+        name,
+        supplier,
+        category,
+        systemQty,
+        baseUnitName,
+        itemCode,
       });
+    }
 
-      results.push({ barcode, status: "created" });
+    const CHUNK_SIZE = 1000;
+    const existingBarcodes = new Set<string>();
+    const allCandidateBarcodes = candidateRows.map((r) => r.barcode);
+
+    for (let i = 0; i < allCandidateBarcodes.length; i += CHUNK_SIZE) {
+      const slice = allCandidateBarcodes.slice(i, i + CHUNK_SIZE);
+      const existing = await prisma.item.findMany({
+        where: { companyId, barcode: { in: slice } },
+        select: { barcode: true },
+      });
+      for (const row of existing) {
+        existingBarcodes.add(row.barcode);
+      }
+    }
+
+    const itemsToCreate: ParsedItemRow[] = [];
+    for (const row of candidateRows) {
+      if (existingBarcodes.has(row.barcode)) {
+        results.push({ barcode: row.barcode, status: "skipped", reason: "already exists" });
+      } else {
+        itemsToCreate.push(row);
+      }
+    }
+
+    if (itemsToCreate.length > 0) {
+      const unitByBarcode = new Map<string, string>();
+      for (const row of itemsToCreate) {
+        unitByBarcode.set(row.barcode, row.baseUnitName);
+      }
+
+      const createdBarcodes = new Set<string>();
+
+      await prisma.$transaction(async (tx) => {
+        for (let i = 0; i < itemsToCreate.length; i += CHUNK_SIZE) {
+          const chunk = itemsToCreate.slice(i, i + CHUNK_SIZE);
+          await tx.item.createMany({
+            data: chunk.map((row) => ({
+              companyId,
+              warehouseId: selectedWarehouseId,
+              barcode: row.barcode,
+              itemCode: row.itemCode,
+              name: row.name,
+              supplier: row.supplier,
+              category: row.category,
+              systemQty: row.systemQty,
+            })),
+            skipDuplicates: true,
+          });
+
+          const createdItems = await tx.item.findMany({
+            where: {
+              companyId,
+              barcode: { in: chunk.map((row) => row.barcode) },
+            },
+            select: { id: true, barcode: true },
+          });
+
+          const newItemRecords = createdItems.filter((it) => !existingBarcodes.has(it.barcode));
+          if (newItemRecords.length > 0) {
+            await tx.itemUnit.createMany({
+              data: newItemRecords.map((it) => ({
+                itemId: it.id,
+                unitName: unitByBarcode.get(it.barcode) || "قطعة",
+                qtyPerUnit: 1,
+                isBase: true,
+              })),
+            });
+            for (const it of newItemRecords) {
+              createdBarcodes.add(it.barcode);
+            }
+          }
+        }
+      }, { timeout: 30000 });
+
+      for (const row of itemsToCreate) {
+        if (createdBarcodes.has(row.barcode)) {
+          results.push({ barcode: row.barcode, status: "created" });
+        } else {
+          results.push({ barcode: row.barcode, status: "skipped", reason: "already exists" });
+        }
+      }
     }
 
     res.json({
@@ -205,6 +336,8 @@ router.post("/import/csv", requireRole("ADMIN"), upload.single("file"), async (r
   } catch (error: any) {
     console.error("CSV Import Error:", error);
     res.status(500).json({ error: `Internal server error during CSV import: ${error.message}` });
+  } finally {
+    await fs.promises.unlink(uploadedPath).catch(() => {});
   }
 });
 
@@ -221,11 +354,27 @@ const updateItemSchema = z.object({
 router.patch("/:id", requireRole("ADMIN"), async (req, res) => {
   const parsed = updateItemSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
-  
+
+  const companyId = req.auth!.companyId;
   try {
+    const existing = await prisma.item.findFirst({
+      where: { id: req.params.id, companyId },
+      select: { id: true },
+    });
+    if (!existing) return res.status(404).json({ error: "Item not found" });
+
+    if (parsed.data.warehouseId) {
+      const wh = await prisma.warehouse.findFirst({
+        where: { id: parsed.data.warehouseId, companyId },
+        select: { id: true },
+      });
+      if (!wh) return res.status(400).json({ error: "invalid warehouseId" });
+    }
+
     const updated = await prisma.item.update({
-      where: { id: req.params.id },
+      where: { id: existing.id },
       data: parsed.data,
+      include: { units: true, warehouse: warehouseSelect },
     });
     res.json(updated);
   } catch (err: any) {
@@ -258,17 +407,24 @@ router.delete("/clear", requireRole("ADMIN"), async (req, res) => {
 // Delete a specific item by ID
 router.delete("/:id", requireRole("ADMIN"), async (req, res) => {
   const id = req.params.id;
+  const companyId = req.auth!.companyId;
   try {
+    const existing = await prisma.item.findFirst({
+      where: { id, companyId },
+      select: { id: true },
+    });
+    if (!existing) return res.status(404).json({ error: "Item not found" });
+
     await prisma.$transaction([
       prisma.itemUnit.deleteMany({
-        where: { itemId: id },
+        where: { itemId: existing.id },
       }),
       prisma.auditRecord.updateMany({
-        where: { itemId: id },
+        where: { itemId: existing.id },
         data: { itemId: null },
       }),
       prisma.item.delete({
-        where: { id },
+        where: { id: existing.id },
       }),
     ]);
     res.status(204).send();
