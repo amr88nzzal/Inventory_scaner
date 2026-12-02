@@ -167,9 +167,13 @@ export default function Tasks() {
                     </tbody>
                   </table>
                   {summary.report?.id && (
-                    <a href={api.reportCsvUrl(summary.report.id)} className="text-signal text-xs mt-2 inline-block hover:underline font-bold">
+                    <button
+                      type="button"
+                      onClick={() => api.downloadReportCsv(summary.report.id)}
+                      className="text-signal text-xs mt-2 inline-block hover:underline font-bold cursor-pointer"
+                    >
                       📥 تنزيل تقرير الفروقات CSV
-                    </a>
+                    </button>
                   )}
                 </div>
               )}

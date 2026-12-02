@@ -1,5 +1,6 @@
-import React, { createContext, useContext, useState } from "react";
-import { api, clearToken, getToken, setToken } from "../lib/api";
+import React, { createContext, useCallback, useContext, useEffect, useState } from "react";
+import { useNavigate } from "react-router-dom";
+import { api, clearLegacyStorage, clearToken, getToken, setToken, setUnauthorizedHandler } from "../lib/api";
 
 interface AuthUser {
   id: string;
@@ -9,6 +10,8 @@ interface AuthUser {
 
 interface AuthContextValue {
   user: AuthUser | null;
+  sessionExpired: boolean;
+  clearSessionExpired: () => void;
   login: (username: string, password: string) => Promise<void>;
   logout: () => void;
 }
@@ -16,43 +19,50 @@ interface AuthContextValue {
 const AuthContext = createContext<AuthContextValue | null>(null);
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
-  const [user, setUser] = useState<AuthUser | null>(() => {
-    try {
-      const raw = localStorage.getItem("inventory_admin_user");
-      if (!raw || raw === "undefined" || raw === "null" || raw === "[object Object]") {
-        localStorage.removeItem("inventory_admin_user");
-        return null;
-      }
-      return JSON.parse(raw);
-    } catch {
-      localStorage.removeItem("inventory_admin_user");
-      return null;
-    }
-  });
+  const navigate = useNavigate();
+  const [user, setUser] = useState<AuthUser | null>(null);
+  const [sessionExpired, setSessionExpired] = useState(false);
+
+  const handleUnauthorized = useCallback(() => {
+    clearToken();
+    setUser(null);
+    setSessionExpired(true);
+    navigate("/login", { replace: true });
+  }, [navigate]);
+
+  useEffect(() => {
+    clearLegacyStorage();
+    setUnauthorizedHandler(handleUnauthorized);
+    return () => setUnauthorizedHandler(null);
+  }, [handleUnauthorized]);
 
   async function login(username: string, password: string) {
+    setSessionExpired(false);
     const res = await api.login(username, password);
     if (!res || !res.token) {
       throw new Error("بيانات الدخول غير صحيحة أو الاستجابة غير مكتملة");
     }
     setToken(res.token);
     const authUser = res.user && typeof res.user === "object" ? res.user : null;
-    if (authUser) {
-      localStorage.setItem("inventory_admin_user", JSON.stringify(authUser));
-    } else {
-      localStorage.removeItem("inventory_admin_user");
-    }
     setUser(authUser);
   }
 
   function logout() {
     clearToken();
-    localStorage.removeItem("inventory_admin_user");
     setUser(null);
-    window.location.href = "/login";
+    setSessionExpired(false);
+    navigate("/login", { replace: true });
   }
 
-  return <AuthContext.Provider value={{ user, login, logout }}>{children}</AuthContext.Provider>;
+  function clearSessionExpired() {
+    setSessionExpired(false);
+  }
+
+  return (
+    <AuthContext.Provider value={{ user, sessionExpired, clearSessionExpired, login, logout }}>
+      {children}
+    </AuthContext.Provider>
+  );
 }
 
 export function useAuth() {

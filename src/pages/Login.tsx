@@ -3,7 +3,7 @@ import { useNavigate } from "react-router-dom";
 import { useAuth } from "../context/AuthContext";
 
 export default function Login() {
-  const { login } = useAuth();
+  const { login, sessionExpired, clearSessionExpired } = useAuth();
   const navigate = useNavigate();
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
@@ -13,6 +13,7 @@ export default function Login() {
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     setError(null);
+    clearSessionExpired();
     setLoading(true);
     try {
       await login(username, password);
@@ -28,7 +29,13 @@ export default function Login() {
     <div className="min-h-screen flex items-center justify-center bg-ink" dir="rtl">
       <form onSubmit={handleSubmit} className="bg-paper rounded-sm w-full max-w-sm p-8">
         <div className="font-display text-2xl font-semibold mb-1">نظام الجرد</div>
-        <div className="text-sm text-graphite/70 mb-8">تسجيل دخول الأدمن</div>
+        <div className="text-sm text-graphite/70 mb-6">تسجيل دخول الأدمن</div>
+
+        {sessionExpired && !error && (
+          <div className="mb-4 text-xs text-warn bg-warn/10 border border-warn/20 rounded-sm p-2.5 font-medium">
+            انتهت صلاحية الجلسة، يرجى تسجيل الدخول مجدداً للمتابعة.
+          </div>
+        )}
 
         <label className="block text-sm mb-1 text-graphite">اسم المستخدم</label>
         <input

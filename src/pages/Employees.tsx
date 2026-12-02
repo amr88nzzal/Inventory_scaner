@@ -10,14 +10,17 @@ export default function Employees() {
 
   async function load() {
     try {
-      const userList = await api.listUsers().catch(() => []);
-      const whList = await api.listWarehouses().catch(() => []);
+      const [userList, whList] = await Promise.all([
+        api.listUsers(),
+        api.listWarehouses(),
+      ]);
       setUsers(Array.isArray(userList) ? userList : []);
       setWarehouses(Array.isArray(whList) ? whList : []);
     } catch (err: any) {
       console.error(err);
       setUsers([]);
       setWarehouses([]);
+      setError(err?.message || "تعذر تحميل قائمة الموظفين");
     }
   }
   useEffect(() => {

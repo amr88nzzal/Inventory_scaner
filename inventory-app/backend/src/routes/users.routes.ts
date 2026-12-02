@@ -42,10 +42,13 @@ router.post("/", requireRole("ADMIN"), async (req, res) => {
 });
 
 router.patch("/:id/deactivate", requireRole("ADMIN"), async (req, res) => {
-  await prisma.user.update({
-    where: { id: req.params.id },
+  const result = await prisma.user.updateMany({
+    where: { id: req.params.id, companyId: req.auth!.companyId },
     data: { active: false },
   });
+  if (result.count === 0) {
+    return res.status(404).json({ error: "User not found" });
+  }
   res.status(204).send();
 });
 

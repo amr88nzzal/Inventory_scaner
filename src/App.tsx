@@ -11,7 +11,8 @@ import Tasks from "./pages/Tasks";
 import PendingItems from "./pages/PendingItems";
 
 function RequireAuth({ children }: { children: React.ReactNode }) {
-  if (!isAuthenticated()) return <Navigate to="/login" replace />;
+  const { user } = useAuth();
+  if (!user || !isAuthenticated()) return <Navigate to="/login" replace />;
   return <>{children}</>;
 }
 

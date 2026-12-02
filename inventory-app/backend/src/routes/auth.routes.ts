@@ -3,6 +3,7 @@ import bcrypt from "bcrypt";
 import jwt from "jsonwebtoken";
 import { z } from "zod";
 import { prisma } from "../prisma";
+import { getJwtSecret, requireAuth } from "../middleware/auth";
 
 const router = Router();
 
@@ -65,12 +66,31 @@ router.post("/login", async (req, res) => {
       role: user.role,
       warehouseScope: user.warehouseScope,
     },
-    process.env.JWT_SECRET as string,
+    getJwtSecret(),
     { expiresIn: (process.env.JWT_EXPIRES_IN || "12h") as any }
   );
 
   return res.json({
     token,
+    user: {
+      id: user.id,
+      name: user.name,
+      username: user.username,
+      role: user.role,
+      companyId: user.companyId,
+    },
+  });
+});
+
+router.get("/me", requireAuth, async (req, res) => {
+  const user = await prisma.user.findUnique({
+    where: { id: req.auth!.userId },
+    select: { id: true, name: true, username: true, role: true, companyId: true, active: true },
+  });
+  if (!user || !user.active) {
+    return res.status(401).json({ error: "Invalid or expired token" });
+  }
+  return res.json({
     user: {
       id: user.id,
       name: user.name,

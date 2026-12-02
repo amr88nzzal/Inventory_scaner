@@ -1,38 +1,83 @@
-const TOKEN_KEY = "inventory_admin_token";
-
 // Point this at your Oracle Cloud deployment in production, or use same-origin /api prefix for full-stack integration
 export const API_BASE_URL = (import.meta as any).env?.VITE_API_BASE_URL || (typeof window !== "undefined"
   ? `${window.location.protocol}//${window.location.host}/api`
   : "http://localhost:3000/api");
 
-export function getToken(): string | null {
+let inMemoryToken: string | null = null;
+let unauthorizedHandler: (() => void) | null = null;
+
+export function clearLegacyStorage() {
   try {
-    const token = localStorage.getItem(TOKEN_KEY);
-    if (!token || token === "undefined" || token === "null" || token === "[object Object]") {
-      return null;
+    if (typeof window !== "undefined" && window.localStorage) {
+      window.localStorage.removeItem("inventory_admin_token");
+      window.localStorage.removeItem("inventory_admin_user");
     }
-    return token;
   } catch {
+    // ignore storage errors
+  }
+}
+
+clearLegacyStorage();
+
+export function setUnauthorizedHandler(handler: (() => void) | null) {
+  unauthorizedHandler = handler;
+}
+
+export function getToken(): string | null {
+  if (!inMemoryToken || inMemoryToken === "undefined" || inMemoryToken === "null" || inMemoryToken === "[object Object]") {
     return null;
   }
+  return inMemoryToken;
 }
+
 export function setToken(token: string | null | undefined) {
-  try {
-    if (!token || token === "undefined" || token === "null") {
-      localStorage.removeItem(TOKEN_KEY);
-    } else {
-      localStorage.setItem(TOKEN_KEY, token);
-    }
-  } catch {
-    // ignore localstorage errors
+  if (!token || token === "undefined" || token === "null") {
+    inMemoryToken = null;
+  } else {
+    inMemoryToken = token;
   }
 }
+
 export function clearToken() {
-  try {
-    localStorage.removeItem(TOKEN_KEY);
-  } catch {
-    // ignore
+  inMemoryToken = null;
+  clearLegacyStorage();
+}
+
+function handleUnauthorizedResponse(path: string) {
+  // Do not treat invalid login credentials on /auth/login as an expired session
+  if (path.startsWith("/auth/login") || path.startsWith("/auth/signup")) {
+    return;
   }
+  clearToken();
+  if (unauthorizedHandler) {
+    unauthorizedHandler();
+  }
+}
+
+function formatApiError(status: number, body: any): string {
+  if (status === 401) {
+    const raw = typeof body?.error === "string" ? body.error : "";
+    if (
+      raw === "Invalid or expired token" ||
+      raw === "Missing or invalid Authorization header"
+    ) {
+      return "انتهت صلاحية الجلسة، يرجى تسجيل الدخول مجدداً";
+    }
+  }
+
+  let errorMsg = `فشل الطلب (${status})`;
+  if (body) {
+    if (typeof body === "string") {
+      errorMsg = body;
+    } else if (typeof body.error === "string") {
+      errorMsg = body.error;
+    } else if (body.error) {
+      errorMsg = typeof body.error === "object" ? JSON.stringify(body.error) : String(body.error);
+    } else if (body.message) {
+      errorMsg = body.message;
+    }
+  }
+  return errorMsg;
 }
 
 async function request(path: string, options: RequestInit = {}, retries = 2): Promise<any> {
@@ -73,19 +118,10 @@ async function request(path: string, options: RequestInit = {}, retries = 2): Pr
   }
 
   if (!res.ok) {
-    let errorMsg = `فشل الطلب (${res.status})`;
-    if (body) {
-      if (typeof body === "string") {
-        errorMsg = body;
-      } else if (typeof body.error === "string") {
-        errorMsg = body.error;
-      } else if (body.error) {
-        errorMsg = typeof body.error === "object" ? JSON.stringify(body.error) : String(body.error);
-      } else if (body.message) {
-        errorMsg = body.message;
-      }
+    if (res.status === 401) {
+      handleUnauthorizedResponse(path);
     }
-    throw new Error(errorMsg);
+    throw new Error(formatApiError(res.status, body));
   }
 
   return body;
@@ -95,6 +131,7 @@ export const api = {
   signup: (payload: object) => request("/auth/signup", { method: "POST", body: JSON.stringify(payload) }),
   login: (username: string, password: string) =>
     request("/auth/login", { method: "POST", body: JSON.stringify({ username, password }) }),
+  me: () => request("/auth/me"),
 
   listUsers: () => request("/users"),
   createUser: (payload: object) => request("/users", { method: "POST", body: JSON.stringify(payload) }),
@@ -119,7 +156,14 @@ export const api = {
       headers: token ? { Authorization: `Bearer ${token}` } : {},
       body: form,
     }).then(async (res) => {
-      if (!res.ok) throw new Error((await res.json().catch(() => ({}))).error || "فشل الاستيراد");
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}));
+        if (res.status === 401) {
+          handleUnauthorizedResponse("/items/import/csv");
+          throw new Error(formatApiError(res.status, body));
+        }
+        throw new Error(body.error || "فشل الاستيراد");
+      }
       return res.json();
     });
   },
@@ -147,4 +191,26 @@ export const api = {
 
   generateReport: (taskId: string) => request(`/tasks/${taskId}/generate`, { method: "POST" }),
   reportCsvUrl: (reportId: string) => `${API_BASE_URL}/reports/${reportId}/csv`,
+  downloadReportCsv: async (reportId: string) => {
+    const token = getToken();
+    const res = await fetch(`${API_BASE_URL}/reports/${reportId}/csv`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      if (res.status === 401) {
+        handleUnauthorizedResponse(`/reports/${reportId}/csv`);
+      }
+      throw new Error(formatApiError(res.status, body));
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `report-${reportId}.csv`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  },
 };

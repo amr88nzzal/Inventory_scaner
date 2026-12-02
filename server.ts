@@ -28,7 +28,48 @@ async function startServer() {
   const app = express();
   const PORT = process.env.PORT ? parseInt(process.env.PORT, 10) : 3000;
 
-  app.use(cors());
+  const configuredOrigins = new Set(
+    [
+      process.env.APP_URL,
+      ...(process.env.CORS_ORIGINS ? process.env.CORS_ORIGINS.split(",") : []),
+    ]
+      .map((v) => v?.trim())
+      .filter((v): v is string => Boolean(v))
+  );
+
+  app.use((req, res, next) => {
+    const requestOrigin = req.headers.origin;
+    const hostHeader = (req.headers["x-forwarded-host"] || req.headers.host || "")
+      .toString()
+      .split(",")[0]
+      .trim();
+
+    let isAllowed = false;
+    if (requestOrigin) {
+      try {
+        const originUrl = new URL(requestOrigin);
+        if (
+          configuredOrigins.has(requestOrigin) ||
+          (hostHeader && originUrl.host === hostHeader) ||
+          originUrl.hostname === "localhost" ||
+          originUrl.hostname === "127.0.0.1" ||
+          requestOrigin === "capacitor://localhost" ||
+          requestOrigin === "ionic://localhost"
+        ) {
+          isAllowed = true;
+        }
+      } catch {
+        isAllowed = false;
+      }
+    }
+
+    return cors({
+      origin: isAllowed && requestOrigin ? requestOrigin : false,
+      credentials: false,
+      methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+      allowedHeaders: ["Content-Type", "Authorization"],
+    })(req, res, next);
+  });
   app.use(express.json({ limit: "10mb" }));
   app.use(express.urlencoded({ extended: true, limit: "10mb" }));
 
