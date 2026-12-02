@@ -9,6 +9,7 @@ import Warehouses from "./pages/Warehouses";
 import Items from "./pages/Items";
 import Tasks from "./pages/Tasks";
 import PendingItems from "./pages/PendingItems";
+import Reports from "./pages/Reports";
 
 function RequireAuth({ children }: { children: React.ReactNode }) {
   const { user } = useAuth();
@@ -19,6 +20,12 @@ function RequireAuth({ children }: { children: React.ReactNode }) {
 function RequireAdmin({ children }: { children: React.ReactNode }) {
   const { user } = useAuth();
   if (user?.role !== "ADMIN") return <Navigate to="/tasks" replace />;
+  return <>{children}</>;
+}
+
+function RequireManager({ children }: { children: React.ReactNode }) {
+  const { user } = useAuth();
+  if (user?.role !== "ADMIN" && user?.role !== "REVIEWER") return <Navigate to="/tasks" replace />;
   return <>{children}</>;
 }
 
@@ -37,6 +44,14 @@ export default function App() {
         >
           <Route index element={<DashboardHome />} />
           <Route path="tasks" element={<Tasks />} />
+          <Route
+            path="reports"
+            element={
+              <RequireManager>
+                <Reports />
+              </RequireManager>
+            }
+          />
           <Route path="items" element={<Items />} />
           <Route
             path="warehouses"
@@ -67,3 +82,4 @@ export default function App() {
     </AuthProvider>
   );
 }
+

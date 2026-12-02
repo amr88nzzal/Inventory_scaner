@@ -1,8 +1,10 @@
 import React, { useEffect, useState } from "react";
+import { Download, FileSpreadsheet, MapPin, Plus, ScanBarcode, X, ZoomIn } from "lucide-react";
 import { api } from "../lib/api";
 import { StatusBadge } from "./DashboardHome";
 import { useAuth } from "../context/AuthContext";
 import CameraScanner from "../components/CameraScanner";
+import PhotoPreviewModal, { PhotoPreviewItem } from "../components/PhotoPreviewModal";
 import { playSuccessBeep, playErrorBeep } from "../lib/audio";
 
 export default function Tasks() {
@@ -11,12 +13,15 @@ export default function Tasks() {
   const [warehouses, setWarehouses] = useState<any[]>([]);
   const [employees, setEmployees] = useState<any[]>([]);
   const [items, setItems] = useState<any[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [pageError, setPageError] = useState<string | null>(null);
   const [showForm, setShowForm] = useState(false);
   const [generating, setGenerating] = useState<string | null>(null);
   const [reportSummaries, setReportSummaries] = useState<Record<string, any>>({});
   const [activeCountTask, setActiveCountTask] = useState<any | null>(null);
 
   async function load() {
+    setLoading(true);
     try {
       if (user?.role === "EMPLOYEE") {
         const myTasks = await api.listMyTasks();
@@ -36,6 +41,9 @@ export default function Tasks() {
     } catch (err: any) {
       console.error(err);
       setTasks([]);
+      setPageError(err?.message || "تعذر تحميل مهام الجرد.");
+    } finally {
+      setLoading(false);
     }
   }
   useEffect(() => {
@@ -44,37 +52,51 @@ export default function Tasks() {
 
   async function handleGenerate(taskId: string) {
     setGenerating(taskId);
+    setPageError(null);
     try {
       const res = await api.generateReport(taskId);
       setReportSummaries((s) => ({ ...s, [taskId]: res }));
       load();
+    } catch (err: any) {
+      setPageError(err?.message || "تعذر توليد التقرير النهائي.");
     } finally {
       setGenerating(null);
     }
   }
 
   return (
-    <div>
-      <div className="flex items-center justify-between mb-8">
+    <div className="space-y-6">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
-          <h1 className="font-display text-2xl font-semibold">
-            {user?.role === "EMPLOYEE" ? "📋 مهام الجرد المسندة لي" : "إدارة مهام الجرد"}
+          <h1 className="font-display text-2xl font-bold text-ink">
+            {user?.role === "EMPLOYEE" ? "مهام الجرد المسندة لي" : "إدارة مهام الجرد"}
           </h1>
-          {user?.role === "EMPLOYEE" && (
-            <p className="text-xs text-graphite/60 mt-1">
-              اختر المهمة المسندة إليك للبدء في مسح وتجميع فئات الجرد للرفوف والأقسام المحددة.
-            </p>
-          )}
+          <p className="text-xs text-graphite/65 mt-1">
+            {user?.role === "EMPLOYEE"
+              ? "اختر المهمة المسندة إليك للبدء في مسح وتجميع قراءات الجرد للمواقع المحددة."
+              : "إنشاء مهام الجرد وتوزيعها على الموظفين وتوليد تقارير المطابقة."}
+          </p>
         </div>
         {user?.role === "ADMIN" && (
           <button
+            type="button"
             onClick={() => setShowForm((v) => !v)}
-            className="bg-ink text-paper px-4 py-2 rounded-sm text-sm hover:bg-signal transition-colors font-semibold shadow-xs cursor-pointer"
+            className="bg-ink text-paper px-4 py-2 rounded-sm text-sm hover:bg-signal transition-colors font-semibold cursor-pointer inline-flex items-center gap-1.5 whitespace-nowrap shrink-0 w-fit"
           >
-            {showForm ? "إلغاء" : "➕ إسناد مهمة جديدة"}
+            {showForm ? <X className="w-4 h-4" /> : <Plus className="w-4 h-4" />}
+            <span>{showForm ? "إلغاء" : "إسناد مهمة جديدة"}</span>
           </button>
         )}
       </div>
+
+      {pageError && (
+        <div className="text-xs text-warn bg-warn/10 border border-warn/25 rounded-sm px-3 py-2.5 font-medium flex items-center justify-between">
+          <span>{pageError}</span>
+          <button type="button" onClick={() => setPageError(null)} className="font-bold opacity-60 hover:opacity-100 cursor-pointer">
+            <X className="w-4 h-4" />
+          </button>
+        </div>
+      )}
 
       {showForm && user?.role === "ADMIN" && (
         <TaskForm
@@ -89,102 +111,120 @@ export default function Tasks() {
       )}
 
       <div className="space-y-4">
-        {(Array.isArray(tasks) ? tasks : []).map((t) => {
-          const summary = reportSummaries[t.id];
-          return (
-            <div key={t.id} className="border border-graphite/15 rounded-sm bg-white p-5 shadow-xs">
-              <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
-                <div>
-                  <div className="flex items-center gap-3">
-                    <span className="font-mono font-bold text-lg text-ink">{t.taskNumber}</span>
-                    <StatusBadge status={t.status} />
-                  </div>
-                  <div className="text-sm text-graphite/70 mt-2 space-y-1">
-                    <div>
-                      <span className="text-xs text-graphite/50">المستودع: </span>
-                      <span className="font-bold text-ink">{t.warehouse?.name}</span>
-                      {t.locationScope && (
-                        <span className="bg-signal/15 text-signal text-xs font-semibold px-2 py-0.5 rounded-sm mr-2 inline-block">
-                          🎯 موقع/رفوف الجرد: {t.locationScope}
+        {loading &&
+          Array.from({ length: 3 }).map((_, i) => (
+            <div key={i} className="border border-graphite/15 rounded-sm bg-white p-5 animate-pulse">
+              <div className="h-5 w-32 bg-graphite/10 rounded-sm mb-3" />
+              <div className="h-4 w-64 bg-graphite/10 rounded-sm" />
+            </div>
+          ))}
+
+        {!loading &&
+          (Array.isArray(tasks) ? tasks : []).map((t) => {
+            const summary = reportSummaries[t.id];
+            return (
+              <div key={t.id} className="border border-graphite/15 rounded-sm bg-white p-5">
+                <div className="flex flex-col md:flex-row md:items-center justify-between gap-4">
+                  <div>
+                    <div className="flex flex-wrap items-center gap-3">
+                      <span className="font-mono font-bold text-lg text-ink">{t.taskNumber}</span>
+                      <StatusBadge status={t.status} />
+                    </div>
+                    <div className="text-sm text-graphite/75 mt-2 space-y-1">
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+                        <span>
+                          <span className="text-xs text-graphite/55">المستودع: </span>
+                          <span className="font-semibold text-ink">{t.warehouse?.name}</span>
                         </span>
-                      )}
-                    </div>
-                    <div>
-                      <span className="text-xs text-graphite/50">الموظفون المسندون: </span>
-                      <span className="font-medium text-ink">
-                        {t.assignees?.map((a: any) => a.user?.name).join("، ") || "لم يعين أحد"}
-                      </span>
+                        {t.locationScope && (
+                          <span className="text-signal text-xs font-semibold inline-flex items-center gap-1">
+                            <MapPin className="w-3.5 h-3.5" />
+                            <span>{t.locationScope}</span>
+                          </span>
+                        )}
+                      </div>
+                      <div>
+                        <span className="text-xs text-graphite/55">الموظفون المسندون: </span>
+                        <span className="font-medium text-ink">
+                          {t.assignees?.map((a: any) => a.user?.name).filter(Boolean).join("، ") || "لم يعين أحد"}
+                        </span>
+                      </div>
                     </div>
                   </div>
-                </div>
 
-                <div className="flex items-center gap-3">
-                  {/* Employee Count Trigger */}
-                  <button
-                    onClick={() => setActiveCountTask(t)}
-                    className="bg-signal text-paper px-4 py-2 rounded-sm text-sm font-bold hover:bg-ink transition-colors flex items-center gap-1.5 cursor-pointer shadow-xs"
-                  >
-                    <span>🔍</span>
-                    <span>بدء / تنفيذ عملية الجرد</span>
-                  </button>
-
-                  {user?.role === "ADMIN" && t.status !== "APPROVED" && (
-                    <button
-                      onClick={() => handleGenerate(t.id)}
-                      disabled={generating === t.id}
-                      className="text-xs border border-graphite/30 px-3 py-2 rounded-sm hover:border-signal transition-colors font-semibold cursor-pointer"
-                    >
-                      {generating === t.id ? "جارٍ التوليد..." : "توليد التقرير النهائي"}
-                    </button>
-                  )}
-                </div>
-              </div>
-
-              {summary && (
-                <div className="mt-4 border-t border-graphite/10 pt-3">
-                  <table className="w-full text-xs">
-                    <thead className="text-graphite/60 bg-graphite/5">
-                      <tr>
-                        <th className="text-right py-1.5 px-2">الباركود</th>
-                        <th className="text-right py-1.5 px-2">اسم الصنف</th>
-                        {t.showVarianceAtEnd && <th className="text-right py-1.5 px-2">الفرق</th>}
-                        <th className="text-right py-1.5 px-2">إعادة عد؟</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      {summary.summary.map((row: any, i: number) => (
-                        <tr key={i} className="border-t border-graphite/5">
-                          <td className="py-1.5 px-2 font-mono">{row.barcode}</td>
-                          <td className="py-1.5 px-2">{row.name}</td>
-                          {t.showVarianceAtEnd && (
-                            <td className={`py-1.5 px-2 font-mono font-bold ${row.flaggedForRecount ? "text-warn" : "text-good"}`}>
-                              {row.varianceQty} ({row.variancePct?.toFixed?.(1)}%)
-                            </td>
-                          )}
-                          <td className="py-1.5 px-2">{row.flaggedForRecount ? "⚠️ نعم" : "لا"}</td>
-                        </tr>
-                      ))}
-                    </tbody>
-                  </table>
-                  {summary.report?.id && (
+                  <div className="flex flex-wrap items-center gap-2.5">
                     <button
                       type="button"
-                      onClick={() => api.downloadReportCsv(summary.report.id)}
-                      className="text-signal text-xs mt-2 inline-block hover:underline font-bold cursor-pointer"
+                      onClick={() => setActiveCountTask(t)}
+                      className="bg-signal text-paper px-4 py-2 rounded-sm text-sm font-semibold hover:bg-ink transition-colors inline-flex items-center gap-1.5 cursor-pointer whitespace-nowrap"
                     >
-                      📥 تنزيل تقرير الفروقات CSV
+                      <ScanBarcode className="w-4 h-4" />
+                      <span>بدء / تنفيذ الجرد</span>
                     </button>
-                  )}
+
+                    {user?.role === "ADMIN" && t.status !== "APPROVED" && (
+                      <button
+                        type="button"
+                        onClick={() => handleGenerate(t.id)}
+                        disabled={generating === t.id}
+                        className="text-xs border border-graphite/25 px-3.5 py-2 rounded-sm hover:border-signal transition-colors font-semibold cursor-pointer inline-flex items-center gap-1.5 whitespace-nowrap disabled:opacity-50"
+                      >
+                        <FileSpreadsheet className="w-3.5 h-3.5 text-graphite/70" />
+                        <span>{generating === t.id ? "جارٍ التوليد..." : "توليد التقرير النهائي"}</span>
+                      </button>
+                    )}
+                  </div>
                 </div>
-              )}
-            </div>
-          );
-        })}
-        {tasks.length === 0 && (
-          <div className="text-graphite/50 text-sm bg-white border border-graphite/15 p-8 text-center rounded-sm">
+
+                {summary && (
+                  <div className="mt-4 border-t border-graphite/10 pt-3 overflow-x-auto">
+                    <table className="w-full text-xs">
+                      <thead className="text-graphite/65 bg-canvas">
+                        <tr>
+                          <th className="text-right py-2 px-2.5 font-semibold">الباركود</th>
+                          <th className="text-right py-2 px-2.5 font-semibold">اسم الصنف</th>
+                          {t.showVarianceAtEnd && <th className="text-right py-2 px-2.5 font-semibold">الفرق</th>}
+                          <th className="text-right py-2 px-2.5 font-semibold">إعادة عد؟</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-graphite/10">
+                        {summary.summary.map((row: any, i: number) => (
+                          <tr key={i}>
+                            <td className="py-2 px-2.5 font-mono">{row.barcode}</td>
+                            <td className="py-2 px-2.5">{row.name}</td>
+                            {t.showVarianceAtEnd && (
+                              <td className={`py-2 px-2.5 font-mono font-bold tabular-nums ${row.flaggedForRecount ? "text-warn" : "text-good"}`}>
+                                {row.varianceQty} ({row.variancePct?.toFixed?.(1)}%)
+                              </td>
+                            )}
+                            <td className={`py-2 px-2.5 font-semibold ${row.flaggedForRecount ? "text-warn" : "text-graphite/70"}`}>
+                              {row.flaggedForRecount ? "نعم — يتطلب إعادة عد" : "لا"}
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                    {summary.report?.id && (
+                      <button
+                        type="button"
+                        onClick={() => api.downloadReportCsv(summary.report.id)}
+                        className="text-signal text-xs mt-3 inline-flex items-center gap-1.5 hover:underline font-semibold cursor-pointer"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>تنزيل تقرير الفروقات CSV</span>
+                      </button>
+                    )}
+                  </div>
+                )}
+              </div>
+            );
+          })}
+
+        {!loading && tasks.length === 0 && (
+          <div className="text-graphite/55 text-sm bg-white border border-graphite/15 p-10 text-center rounded-sm">
             {user?.role === "EMPLOYEE"
-              ? "لا توجد مهام جرد مسندة لك حالياً. يُرجى مراجعة مسؤول النظام."
-              : "لا توجد مهام جرد مضافة بعد."}
+              ? "لا توجد مهام جرد مسندة لك حالياً. يرجى مراجعة مسؤول النظام."
+              : "لا توجد مهام جرد مضافة بعد. اضغط على «إسناد مهمة جديدة» للبدء."}
           </div>
         )}
       </div>
@@ -278,7 +318,7 @@ function TaskForm({
           {error}
         </div>
       )}
-      <div className="grid grid-cols-2 gap-4">
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
         <div>
           <label className="block text-xs text-graphite/60 mb-1 font-bold">رقم المهمة</label>
           <input
@@ -473,7 +513,7 @@ function TaskForm({
         </div>
       </div>
 
-      <div className="grid grid-cols-2 gap-4 mt-2">
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 mt-2">
         <div className="space-y-2">
           <label className="flex items-center gap-2 text-sm cursor-pointer select-none">
             <input type="checkbox" checked={form.blindCount} onChange={(e) => setForm({ ...form, blindCount: e.target.checked })} />
@@ -534,8 +574,9 @@ function AuditCounterModal({
 
     if (task.warehouse?.locations?.length > 0) {
       task.warehouse.locations.forEach((l: any) => {
-        if (l.name && !list.includes(l.name)) {
-          list.push(l.name);
+        const locLabel = l.label || l.name;
+        if (locLabel && !list.includes(locLabel)) {
+          list.push(locLabel);
         }
       });
     }
@@ -588,6 +629,25 @@ function AuditCounterModal({
   const [recordToDelete, setRecordToDelete] = useState<any | null>(null);
   const [deletingRecord, setDeletingRecord] = useState(false);
   const [tableSearchQuery, setTableSearchQuery] = useState("");
+  const [photoPreview, setPhotoPreview] = useState<{ items: PhotoPreviewItem[]; initialIndex: number } | null>(null);
+
+  function openScanPhotoPreview(targetRecord: any) {
+    const withPhotos = recentScans.filter((s) => Boolean(s?.photoUrl));
+    const items: PhotoPreviewItem[] = withPhotos.map((s) => ({
+      url: s.photoUrl,
+      title: s.item?.name || "صنف قيد المراجعة",
+      barcode: s.barcodeScanned || s.barcode,
+      subtitle: `الموقع: ${s.locationLabel || s.location || "—"} • الكمية: ${s.qtyInUnit} ${s.unitName || "قطعة"}${s.employee?.name ? ` • الموظف: ${s.employee.name}` : ""}`,
+      badge: {
+        label: s.condition === "DAMAGED" ? "تالف" : "سليم",
+        tone: s.condition === "DAMAGED" ? "warn" : "good",
+      },
+    }));
+    const idx = withPhotos.findIndex((s) => s.id === targetRecord.id);
+    if (items.length > 0) {
+      setPhotoPreview({ items, initialIndex: idx >= 0 ? idx : 0 });
+    }
+  }
 
   // Unknown item reporting state
   const [showPendingForm, setShowPendingForm] = useState(false);
@@ -1108,11 +1168,32 @@ function AuditCounterModal({
                 </select>
               </div>
 
-              <div className="col-span-3 md:col-span-1 flex items-end">
-                <label className="w-full bg-graphite/10 hover:bg-graphite/20 text-ink px-2.5 py-1 rounded cursor-pointer font-bold text-[11px] flex items-center justify-center gap-1 border border-graphite/20">
-                  📷 <span>{photoUrl ? "تم إرفاق صورة ✓" : "إرفاق صورة"}</span>
+              <div className="col-span-3 md:col-span-1 flex items-end gap-1.5">
+                <label className="flex-1 bg-graphite/10 hover:bg-graphite/20 text-ink px-2.5 py-1 rounded cursor-pointer font-bold text-[11px] flex items-center justify-center gap-1 border border-graphite/20">
+                  📷 <span>{photoUrl ? "تغيير الصورة ✓" : "إرفاق صورة"}</span>
                   <input type="file" accept="image/*" capture="environment" className="hidden" onChange={handlePhotoUpload} />
                 </label>
+                {photoUrl && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setPhotoPreview({
+                        items: [
+                          {
+                            url: photoUrl,
+                            title: selectedItem?.name || query || "صورة مرفقة",
+                            barcode: selectedItem?.barcode,
+                          },
+                        ],
+                        initialIndex: 0,
+                      })
+                    }
+                    className="w-8 h-8 rounded-sm border border-signal/40 overflow-hidden shrink-0 cursor-pointer hover:opacity-85"
+                    title="معاينة الصورة المرفقة"
+                  >
+                    <img src={photoUrl} alt="معاينة" className="w-full h-full object-cover" />
+                  </button>
+                )}
               </div>
             </div>
 
@@ -1258,12 +1339,33 @@ function AuditCounterModal({
                   </div>
 
                   {pendingPhotoUrl ? (
-                    <div className="relative w-24 h-24 rounded border border-graphite/20 overflow-hidden shadow-xs">
-                      <img src={pendingPhotoUrl} alt="معاينة الصورة" className="w-full h-full object-cover" />
+                    <div className="relative w-28 h-28 rounded border border-graphite/20 overflow-hidden shadow-xs group">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setPhotoPreview({
+                            items: [
+                              {
+                                url: pendingPhotoUrl,
+                                title: pendingName || "صورة الصنف المرفوعة",
+                                barcode: pendingBarcode,
+                              },
+                            ],
+                            initialIndex: 0,
+                          })
+                        }
+                        className="w-full h-full cursor-pointer block"
+                        title="تكبير الصورة"
+                      >
+                        <img src={pendingPhotoUrl} alt="معاينة الصورة" referrerPolicy="no-referrer" className="w-full h-full object-cover" />
+                        <span className="absolute inset-0 bg-ink/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center text-white">
+                          <ZoomIn className="w-5 h-5" />
+                        </span>
+                      </button>
                       <button
                         type="button"
                         onClick={() => setPendingPhotoUrl("")}
-                        className="absolute top-0.5 right-0.5 bg-warn text-paper rounded-full w-5 h-5 flex items-center justify-center font-bold text-[10px]"
+                        className="absolute top-1 left-1 bg-warn text-paper rounded-full w-5 h-5 flex items-center justify-center font-bold text-[10px] cursor-pointer"
                       >
                         ✕
                       </button>
@@ -1354,7 +1456,7 @@ function AuditCounterModal({
                   <button
                     type="button"
                     onClick={() => handleAdjustQty(sc, 1)}
-                    className="bg-good/15 hover:bg-good hover:text-paper text-good font-black w-8 h-8 rounded flex items-center justify-center text-lg shadow-xs cursor-pointer active:scale-95 transition-transform"
+                    className="bg-good/15 hover:bg-good hover:text-paper text-good font-black w-11 h-11 rounded-sm flex items-center justify-center text-lg cursor-pointer active:scale-95 transition-transform"
                     title="زيادة الكمية بـ 1"
                   >
                     +
@@ -1364,7 +1466,7 @@ function AuditCounterModal({
                   <button
                     type="button"
                     onClick={() => openEditModal(sc)}
-                    className="my-1 font-mono font-extrabold text-sm text-signal text-center"
+                    className="my-1 font-mono font-extrabold text-sm text-signal text-center tabular-nums"
                   >
                     <div>{sc.qtyInUnit}</div>
                     <div className="text-[9px] font-sans font-bold text-graphite/70">{sc.unitName || "قطعة"}</div>
@@ -1374,7 +1476,7 @@ function AuditCounterModal({
                   <button
                     type="button"
                     onClick={() => handleAdjustQty(sc, -1)}
-                    className="bg-warn/15 hover:bg-warn hover:text-paper text-warn font-black w-8 h-8 rounded flex items-center justify-center text-lg shadow-xs cursor-pointer active:scale-95 transition-transform"
+                    className="bg-warn/15 hover:bg-warn hover:text-paper text-warn font-black w-11 h-11 rounded-sm flex items-center justify-center text-lg cursor-pointer active:scale-95 transition-transform"
                     title="إنقاص الكمية بـ 1"
                   >
                     -
@@ -1409,7 +1511,14 @@ function AuditCounterModal({
                     </span>
 
                     {sc.photoUrl && (
-                      <span className="text-signal font-bold">📷 صورة</span>
+                      <button
+                        type="button"
+                        onClick={() => openScanPhotoPreview(sc)}
+                        className="inline-flex items-center gap-1 text-signal font-bold bg-signal/10 px-1.5 py-0.5 rounded-sm border border-signal/25 cursor-pointer hover:bg-signal hover:text-white transition-colors"
+                      >
+                        <img src={sc.photoUrl} alt="صورة" className="w-4 h-4 object-cover rounded-xs" />
+                        <span>معاينة</span>
+                      </button>
                     )}
 
                     {sc.notes && (
@@ -1547,7 +1656,17 @@ function AuditCounterModal({
                     <td className="py-3 px-4 text-[11px] text-graphite/70">
                       <div className="flex items-center gap-2">
                         {sc.photoUrl && (
-                          <img src={sc.photoUrl} alt="صورة الصنف" className="w-8 h-8 object-cover rounded border border-graphite/20 shrink-0" />
+                          <button
+                            type="button"
+                            onClick={() => openScanPhotoPreview(sc)}
+                            className="group/thumb relative w-12 h-12 rounded-sm border border-graphite/25 overflow-hidden shrink-0 cursor-pointer hover:border-signal transition-colors"
+                            title="انقر لمعاينة الصورة بالحجم الكامل"
+                          >
+                            <img src={sc.photoUrl} alt="صورة الصنف" referrerPolicy="no-referrer" className="w-full h-full object-cover" />
+                            <span className="absolute inset-0 bg-ink/45 opacity-0 group-hover/thumb:opacity-100 transition-opacity flex items-center justify-center text-white">
+                              <ZoomIn className="w-4 h-4" />
+                            </span>
+                          </button>
                         )}
                         {sc.notes ? (
                           <span className="truncate max-w-[120px]" title={sc.notes}>📝 {sc.notes}</span>
@@ -1600,15 +1719,15 @@ function AuditCounterModal({
       </div>
 
       {/* Bottom Actions Bar: Finish Audit (Temporary or Final) */}
-      <div className="bg-ink text-paper px-6 py-3 border-t border-white/10 flex flex-wrap items-center justify-between gap-4 shadow-lg shrink-0">
-        <div className="text-xs text-white/70 font-medium flex items-center gap-2">
+      <div className="bg-ink text-paper px-4 sm:px-6 py-3 border-t border-white/10 flex flex-wrap items-center justify-between gap-3 shrink-0">
+        <div className="text-xs text-white/75 font-medium flex items-center gap-2">
           <span>إجمالي الأصناف المجرودة:</span>
-          <span className="bg-white/20 text-white font-mono font-bold px-2.5 py-0.5 rounded text-sm">
+          <span className="bg-white/15 text-white font-mono font-bold px-2.5 py-0.5 rounded-sm text-sm tabular-nums">
             {recentScans.length} صنف
           </span>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-2 sm:gap-3">
           {/* Button 1: Finish Temporarily (Resume Later) */}
           <button
             type="button"
@@ -1779,8 +1898,29 @@ function AuditCounterModal({
                   </label>
                   {editPhotoUrl && (
                     <div className="flex items-center gap-2">
-                      <img src={editPhotoUrl} alt="تعديل الصورة" className="w-8 h-8 object-cover rounded border border-graphite/30" />
-                      <button type="button" onClick={() => setEditPhotoUrl("")} className="text-warn text-xs font-bold">إزالة</button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setPhotoPreview({
+                            items: [
+                              {
+                                url: editPhotoUrl,
+                                title: editingScan.item?.name || "صورة الصنف",
+                                barcode: editingScan.barcodeScanned || editingScan.barcode,
+                              },
+                            ],
+                            initialIndex: 0,
+                          })
+                        }
+                        className="group relative w-12 h-12 rounded-sm border border-graphite/30 overflow-hidden cursor-pointer hover:border-signal"
+                        title="تكبير الصورة"
+                      >
+                        <img src={editPhotoUrl} alt="تعديل الصورة" referrerPolicy="no-referrer" className="w-full h-full object-cover" />
+                        <span className="absolute inset-0 bg-ink/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center text-white">
+                          <ZoomIn className="w-4 h-4" />
+                        </span>
+                      </button>
+                      <button type="button" onClick={() => setEditPhotoUrl("")} className="text-warn text-xs font-bold cursor-pointer">إزالة</button>
                     </div>
                   )}
                 </div>
@@ -1879,6 +2019,14 @@ function AuditCounterModal({
             </div>
           </div>
         </div>
+      )}
+
+      {photoPreview && (
+        <PhotoPreviewModal
+          items={photoPreview.items}
+          initialIndex={photoPreview.initialIndex}
+          onClose={() => setPhotoPreview(null)}
+        />
       )}
     </div>
   );

@@ -1,12 +1,15 @@
 import React, { useEffect, useState } from "react";
+import { AlertTriangle, Check, CheckCircle2, Image as ImageIcon, RefreshCw, X, ZoomIn } from "lucide-react";
 import { api } from "../lib/api";
+import PhotoPreviewModal, { PhotoPreviewItem } from "../components/PhotoPreviewModal";
 
 export default function PendingItems() {
   const [items, setItems] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [rowStates, setRowStates] = useState<Record<string, any>>({});
-  const [selectedPhoto, setSelectedPhoto] = useState<string | null>(null);
+  const [photoPreview, setPhotoPreview] = useState<{ items: PhotoPreviewItem[]; initialIndex: number } | null>(null);
+  const [itemToReject, setItemToReject] = useState<any | null>(null);
   const [statusMessage, setStatusMessage] = useState<{ type: "success" | "error"; text: string } | null>(null);
 
   async function load() {
@@ -16,7 +19,6 @@ export default function PendingItems() {
       const validList = Array.isArray(pendingList) ? pendingList : [];
       setItems(validList);
 
-      // Initialize row edit states
       const initialStates: Record<string, any> = {};
       validList.forEach((p: any) => {
         initialStates[p.id] = {
@@ -75,7 +77,7 @@ export default function PendingItems() {
 
       setStatusMessage({
         type: "success",
-        text: `✅ تم اعتماد المادة (${row.name || row.barcode}) ونقلها إلى سجل المواد والسيستم بنجاح!`,
+        text: `تم اعتماد المادة (${row.name || row.barcode}) ونقلها إلى سجل الأصناف بنجاح.`,
       });
       load();
     } catch (err: any) {
@@ -85,13 +87,15 @@ export default function PendingItems() {
     }
   }
 
-  async function handleReject(id: string) {
-    if (!confirm("هل أنت متأكد من رفض هذه المادة؟")) return;
+  async function handleRejectConfirm() {
+    if (!itemToReject) return;
+    const id = itemToReject.id;
     setBusyId(id);
     setStatusMessage(null);
     try {
       await api.rejectPendingItem(id);
-      setStatusMessage({ type: "success", text: "تم رفض المادة بنجاح." });
+      setItemToReject(null);
+      setStatusMessage({ type: "success", text: "تم رفض المادة وحذفها من قائمة الانتظار." });
       load();
     } catch (err: any) {
       setStatusMessage({ type: "error", text: "فشل الرفض: " + (err.message || "") });
@@ -102,54 +106,56 @@ export default function PendingItems() {
 
   return (
     <div className="space-y-6 text-right" dir="rtl">
-      {/* Header Banner */}
-      <div className="bg-white border border-graphite/15 p-5 rounded-sm shadow-xs flex flex-wrap items-center justify-between gap-4">
+      <div className="bg-white border border-graphite/15 p-5 rounded-sm flex flex-wrap items-center justify-between gap-4">
         <div>
-          <h1 className="font-display text-xl md:text-2xl font-bold text-ink flex items-center gap-2">
-            <span>📦 مواد قيد المراجعة والاعتماد</span>
-            <span className="bg-warn/15 text-warn text-xs px-2.5 py-0.5 rounded-full font-mono font-bold">
-              {items.length} صنف معلق
+          <div className="flex flex-wrap items-center gap-2.5">
+            <h1 className="font-display text-2xl font-bold text-ink">مواد قيد المراجعة والاعتماد</h1>
+            <span className="text-xs font-mono font-semibold text-graphite/70 tabular-nums">
+              · {items.length} صنف معلق
             </span>
-          </h1>
-          <p className="text-xs md:text-sm text-graphite/70 mt-1">
-            الأصناف والمواد التي مسحها الموظفون أثناء الجرد ولم تكن مسجلة بقاعدة البيانات. يمكنك تعديل الحقول، تحديد الكمية الدفترية حسب السيستم، ثم الاعتماد أو الرفض.
+          </div>
+          <p className="text-xs sm:text-sm text-graphite/65 mt-1">
+            الأصناف التي مسحها الموظفون ولم تكن مسجلة بقاعدة البيانات. راجع الحقول وحدد الرصيد الدفتري ثم اعتمدها أو ارفضها.
           </p>
         </div>
 
         <button
+          type="button"
           onClick={load}
           disabled={loading}
-          className="bg-paper hover:bg-graphite/10 text-ink border border-graphite/20 px-3.5 py-1.5 rounded text-xs font-bold transition-colors cursor-pointer flex items-center gap-1.5"
+          className="bg-white hover:bg-graphite/5 text-ink border border-graphite/25 px-4 py-2 rounded-sm text-xs font-semibold transition-colors cursor-pointer inline-flex items-center gap-1.5 whitespace-nowrap shrink-0"
         >
-          <span>🔄</span>
+          <RefreshCw className={`w-3.5 h-3.5 ${loading ? "animate-spin" : ""}`} />
           <span>{loading ? "جارٍ التحديث..." : "تحديث القائمة"}</span>
         </button>
       </div>
 
-      {/* Notifications Banner */}
       {statusMessage && (
         <div
-          className={`p-3 rounded text-xs font-bold flex items-center justify-between border ${
+          className={`p-3 rounded-sm text-xs font-semibold flex items-center justify-between border ${
             statusMessage.type === "success"
-              ? "bg-good/10 text-good border-good/20"
-              : "bg-warn/10 text-warn border-warn/20"
+              ? "bg-good/10 text-good border-good/25"
+              : "bg-warn/10 text-warn border-warn/25"
           }`}
         >
           <span>{statusMessage.text}</span>
-          <button onClick={() => setStatusMessage(null)} className="text-graphite/60 hover:text-ink font-bold">
-            ✕
+          <button
+            type="button"
+            onClick={() => setStatusMessage(null)}
+            className="text-graphite/60 hover:text-ink font-bold cursor-pointer"
+          >
+            <X className="w-4 h-4" />
           </button>
         </div>
       )}
 
-      {/* Main Table for Admin Reviewing Pending Items */}
-      <div className="bg-white border border-graphite/20 rounded-sm shadow-md overflow-hidden">
+      <div className="bg-white border border-graphite/15 rounded-sm overflow-hidden">
         <div className="overflow-x-auto">
           <table className="w-full text-right border-collapse min-w-[1100px]">
             <thead>
-              <tr className="bg-graphite/10 text-ink text-xs font-bold border-b border-graphite/20">
+              <tr className="bg-graphite/5 text-ink text-xs font-semibold border-b border-graphite/15">
                 <th className="p-2.5 text-center w-12">#</th>
-                <th className="p-2.5 w-16 text-center">الصورة</th>
+                <th className="p-2.5 w-20 text-center">الصورة</th>
                 <th className="p-2.5 min-w-[140px]">رقم الباركود *</th>
                 <th className="p-2.5 min-w-[170px]">اسم المادة *</th>
                 <th className="p-2.5 min-w-[120px]">المورد</th>
@@ -160,184 +166,211 @@ export default function PendingItems() {
                 <th className="p-2.5 w-28 text-center bg-signal/10 text-signal">الكمية (السيستم)</th>
                 <th className="p-2.5 w-24 text-center">السعر</th>
                 <th className="p-2.5 min-w-[120px]">المُبلِغ / المكان</th>
-                <th className="p-2.5 w-36 text-center sticky left-0 bg-graphite/10 shadow-xs">الإجراء (اعتماد / رفض)</th>
+                <th className="p-2.5 w-40 text-center sticky left-0 bg-canvas border-r border-graphite/15">الإجراء</th>
               </tr>
             </thead>
-            <tbody className="divide-y divide-graphite/15 text-xs">
-              {(Array.isArray(items) ? items : []).map((p, idx) => {
-                const row = rowStates[p.id] || {};
-                const photo = row.photoProductUrl || p.photoProductUrl || p.photoBarcodeUrl;
-
-                return (
-                  <tr key={p.id} className="hover:bg-signal/5 transition-colors">
-                    {/* Index */}
-                    <td className="p-2 text-center font-mono font-bold text-graphite/60">{idx + 1}</td>
-
-                    {/* Photo Thumbnail */}
-                    <td className="p-2 text-center">
-                      {photo ? (
-                        <button
-                          type="button"
-                          onClick={() => setSelectedPhoto(photo)}
-                          className="w-11 h-11 rounded border border-graphite/20 overflow-hidden bg-graphite/5 cursor-pointer hover:opacity-80 transition-opacity mx-auto block"
-                          title="انقر لتكبير الصورة"
-                        >
-                          <img src={photo} alt="صورة المادة" className="w-full h-full object-cover" />
-                        </button>
-                      ) : (
-                        <span className="text-[10px] text-graphite/40 italic block text-center">لا توجد</span>
-                      )}
-                    </td>
-
-                    {/* Barcode Input */}
-                    <td className="p-2">
-                      <input
-                        type="text"
-                        className="w-full border border-graphite/30 rounded px-2 py-1 font-mono font-bold text-xs bg-white focus:border-signal"
-                        value={row.barcode ?? ""}
-                        onChange={(e) => handleFieldChange(p.id, "barcode", e.target.value)}
-                      />
-                    </td>
-
-                    {/* Item Name Input */}
-                    <td className="p-2">
-                      <input
-                        type="text"
-                        className="w-full border border-graphite/30 rounded px-2 py-1 font-bold text-xs bg-white text-ink focus:border-signal"
-                        value={row.name ?? ""}
-                        placeholder="اسم المادة..."
-                        onChange={(e) => handleFieldChange(p.id, "name", e.target.value)}
-                      />
-                    </td>
-
-                    {/* Supplier Input */}
-                    <td className="p-2">
-                      <input
-                        type="text"
-                        className="w-full border border-graphite/30 rounded px-2 py-1 text-xs bg-white focus:border-signal"
-                        value={row.supplier ?? ""}
-                        placeholder="المورد..."
-                        onChange={(e) => handleFieldChange(p.id, "supplier", e.target.value)}
-                      />
-                    </td>
-
-                    {/* Category Input */}
-                    <td className="p-2">
-                      <input
-                        type="text"
-                        className="w-full border border-graphite/30 rounded px-2 py-1 text-xs bg-white focus:border-signal"
-                        value={row.category ?? ""}
-                        placeholder="المجموعة..."
-                        onChange={(e) => handleFieldChange(p.id, "category", e.target.value)}
-                      />
-                    </td>
-
-                    {/* Account No / SKU Input */}
-                    <td className="p-2">
-                      <input
-                        type="text"
-                        className="w-full border border-graphite/30 rounded px-2 py-1 font-mono text-xs bg-white focus:border-signal"
-                        value={row.accountNo ?? ""}
-                        placeholder="كود الحسابات..."
-                        onChange={(e) => handleFieldChange(p.id, "accountNo", e.target.value)}
-                      />
-                    </td>
-
-                    {/* Unit Name Select */}
-                    <td className="p-2">
-                      <select
-                        className="w-full border border-graphite/30 rounded px-1.5 py-1 text-xs font-bold bg-white"
-                        value={row.unitName ?? "قطعة"}
-                        onChange={(e) => handleFieldChange(p.id, "unitName", e.target.value)}
-                      >
-                        <option value="قطعة">قطعة</option>
-                        <option value="صندوق">صندوق</option>
-                        <option value="كرتونة">كرتونة</option>
-                        <option value="طرد">طرد</option>
-                        <option value="كيلو">كيلو</option>
-                        <option value="جرام">جرام</option>
-                        <option value="لتر">لتر</option>
-                        <option value="متر">متر</option>
-                      </select>
-                    </td>
-
-                    {/* Counted Quantity (Reported by Employee) */}
-                    <td className="p-2 text-center">
-                      <input
-                        type="number"
-                        step="any"
-                        className="w-full border border-graphite/30 rounded px-1.5 py-1 text-xs font-mono font-bold text-center bg-graphite/5 text-ink"
-                        value={row.quantity ?? 1}
-                        onChange={(e) => handleFieldChange(p.id, "quantity", parseFloat(e.target.value) || 0)}
-                      />
-                    </td>
-
-                    {/* System Quantity Input (Set by Admin) */}
-                    <td className="p-2 text-center bg-signal/5">
-                      <input
-                        type="number"
-                        step="any"
-                        className="w-full border-2 border-signal/40 rounded px-1.5 py-1 text-xs font-mono font-bold text-center bg-white text-signal focus:border-signal"
-                        value={row.systemQty ?? 0}
-                        placeholder="0"
-                        onChange={(e) => handleFieldChange(p.id, "systemQty", parseFloat(e.target.value) || 0)}
-                      />
-                    </td>
-
-                    {/* Price Input */}
-                    <td className="p-2 text-center">
-                      <input
-                        type="number"
-                        step="0.01"
-                        className="w-full border border-graphite/30 rounded px-1.5 py-1 text-xs font-mono text-center bg-white"
-                        value={row.price ?? ""}
-                        placeholder="0.00"
-                        onChange={(e) => handleFieldChange(p.id, "price", e.target.value)}
-                      />
-                    </td>
-
-                    {/* Reporter & Location */}
-                    <td className="p-2 text-[11px] leading-tight">
-                      <div className="font-bold text-ink">{p.reportedBy?.name || "موظف الجرد"}</div>
-                      <div className="text-graphite/60 font-mono text-[10px]">{p.location || "رف غير محدد"}</div>
-                    </td>
-
-                    {/* End of Row Action Buttons (الاعتماد والرفض بنهاية السطر) */}
-                    <td className="p-2 text-center sticky left-0 bg-white/95 backdrop-blur-xs border-r border-graphite/15">
-                      <div className="flex items-center justify-center gap-1.5">
-                        {/* Approve Button */}
-                        <button
-                          type="button"
-                          disabled={busyId === p.id}
-                          onClick={() => handleApprove(p.id)}
-                          className="bg-good hover:bg-ink text-white px-3 py-1.5 rounded text-xs font-bold transition-colors cursor-pointer shadow-xs flex items-center gap-1"
-                          title="اعتماد المادة وإضافتها للسيستم"
-                        >
-                          <span>✓</span>
-                          <span>{busyId === p.id ? "جارٍ..." : "اعتماد"}</span>
-                        </button>
-
-                        {/* Reject Button */}
-                        <button
-                          type="button"
-                          disabled={busyId === p.id}
-                          onClick={() => handleReject(p.id)}
-                          className="bg-white hover:bg-warn/10 text-warn border border-warn/40 px-2.5 py-1.5 rounded text-xs font-bold transition-colors cursor-pointer"
-                          title="رفض المادة"
-                        >
-                          <span>✕</span>
-                          <span>رفض</span>
-                        </button>
-                      </div>
+            <tbody className="divide-y divide-graphite/10 text-xs">
+              {loading &&
+                Array.from({ length: 3 }).map((_, i) => (
+                  <tr key={i} className="animate-pulse">
+                    <td colSpan={13} className="p-3">
+                      <div className="h-7 bg-graphite/10 rounded-sm w-full" />
                     </td>
                   </tr>
-                );
-              })}
+                ))}
+
+              {!loading &&
+                (Array.isArray(items) ? items : []).map((p, idx) => {
+                  const row = rowStates[p.id] || {};
+                  const productUrl = row.photoProductUrl || p.photoProductUrl;
+                  const barcodeUrl = p.photoBarcodeUrl;
+                  const photo = productUrl || barcodeUrl;
+                  const rowPhotos: PhotoPreviewItem[] = [];
+                  if (productUrl) {
+                    rowPhotos.push({
+                      url: productUrl,
+                      title: row.name || p.name || "صورة المنتج",
+                      barcode: row.barcode || p.barcode,
+                      subtitle: `المُبلِغ: ${p.reportedBy?.name || "موظف الجرد"} • الموقع: ${p.location || "غير محدد"} • صورة المنتج`,
+                    });
+                  }
+                  if (barcodeUrl && barcodeUrl !== productUrl) {
+                    rowPhotos.push({
+                      url: barcodeUrl,
+                      title: row.name || p.name || "صورة الباركود",
+                      barcode: row.barcode || p.barcode,
+                      subtitle: `المُبلِغ: ${p.reportedBy?.name || "موظف الجرد"} • الموقع: ${p.location || "غير محدد"} • صورة الباركود`,
+                    });
+                  }
+
+                  return (
+                    <tr key={p.id} className="hover:bg-signal/5 transition-colors">
+                      <td className="p-2 text-center font-mono font-semibold text-graphite/60 tabular-nums">{idx + 1}</td>
+
+                      <td className="p-2 text-center">
+                        {photo ? (
+                          <button
+                            type="button"
+                            onClick={() => setPhotoPreview({ items: rowPhotos, initialIndex: 0 })}
+                            className="group relative w-14 h-14 rounded-sm border border-graphite/25 overflow-hidden bg-canvas cursor-pointer hover:border-signal transition-colors mx-auto block"
+                            title="انقر لمعاينة الصورة بالحجم الكامل والتكبير"
+                          >
+                            <img src={photo} alt="صورة المادة" referrerPolicy="no-referrer" className="w-full h-full object-cover" />
+                            <span className="absolute inset-0 bg-ink/45 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center text-white">
+                              <ZoomIn className="w-4 h-4" />
+                            </span>
+                            {rowPhotos.length > 1 && (
+                              <span className="absolute bottom-0.5 left-0.5 bg-ink/85 text-white font-mono text-[9px] px-1 rounded-xs">
+                                +{rowPhotos.length}
+                              </span>
+                            )}
+                          </button>
+                        ) : (
+                          <span className="inline-flex items-center justify-center w-14 h-14 rounded-sm bg-graphite/5 text-graphite/35">
+                            <ImageIcon className="w-5 h-5" />
+                          </span>
+                        )}
+                      </td>
+
+                      <td className="p-2">
+                        <input
+                          type="text"
+                          className="w-full border border-graphite/25 rounded-sm px-2 py-1.5 font-mono font-semibold text-xs bg-white focus:border-signal outline-none"
+                          value={row.barcode ?? ""}
+                          onChange={(e) => handleFieldChange(p.id, "barcode", e.target.value)}
+                        />
+                      </td>
+
+                      <td className="p-2">
+                        <input
+                          type="text"
+                          className="w-full border border-graphite/25 rounded-sm px-2 py-1.5 font-semibold text-xs bg-white text-ink focus:border-signal outline-none"
+                          value={row.name ?? ""}
+                          placeholder="اسم المادة..."
+                          onChange={(e) => handleFieldChange(p.id, "name", e.target.value)}
+                        />
+                      </td>
+
+                      <td className="p-2">
+                        <input
+                          type="text"
+                          className="w-full border border-graphite/25 rounded-sm px-2 py-1.5 text-xs bg-white focus:border-signal outline-none"
+                          value={row.supplier ?? ""}
+                          placeholder="المورد..."
+                          onChange={(e) => handleFieldChange(p.id, "supplier", e.target.value)}
+                        />
+                      </td>
+
+                      <td className="p-2">
+                        <input
+                          type="text"
+                          className="w-full border border-graphite/25 rounded-sm px-2 py-1.5 text-xs bg-white focus:border-signal outline-none"
+                          value={row.category ?? ""}
+                          placeholder="المجموعة..."
+                          onChange={(e) => handleFieldChange(p.id, "category", e.target.value)}
+                        />
+                      </td>
+
+                      <td className="p-2">
+                        <input
+                          type="text"
+                          className="w-full border border-graphite/25 rounded-sm px-2 py-1.5 font-mono text-xs bg-white focus:border-signal outline-none"
+                          value={row.accountNo ?? ""}
+                          placeholder="كود الحسابات..."
+                          onChange={(e) => handleFieldChange(p.id, "accountNo", e.target.value)}
+                        />
+                      </td>
+
+                      <td className="p-2">
+                        <select
+                          className="w-full border border-graphite/25 rounded-sm px-1.5 py-1.5 text-xs font-semibold bg-white focus:border-signal outline-none"
+                          value={row.unitName ?? "قطعة"}
+                          onChange={(e) => handleFieldChange(p.id, "unitName", e.target.value)}
+                        >
+                          <option value="قطعة">قطعة</option>
+                          <option value="صندوق">صندوق</option>
+                          <option value="كرتونة">كرتونة</option>
+                          <option value="طرد">طرد</option>
+                          <option value="كيلو">كيلو</option>
+                          <option value="جرام">جرام</option>
+                          <option value="لتر">لتر</option>
+                          <option value="متر">متر</option>
+                        </select>
+                      </td>
+
+                      <td className="p-2 text-center">
+                        <input
+                          type="number"
+                          step="any"
+                          className="w-full border border-graphite/25 rounded-sm px-1.5 py-1.5 text-xs font-mono font-bold text-center bg-graphite/5 text-ink outline-none"
+                          value={row.quantity ?? 1}
+                          onChange={(e) => handleFieldChange(p.id, "quantity", parseFloat(e.target.value) || 0)}
+                        />
+                      </td>
+
+                      <td className="p-2 text-center bg-signal/5">
+                        <input
+                          type="number"
+                          step="any"
+                          className="w-full border border-signal/50 rounded-sm px-1.5 py-1.5 text-xs font-mono font-bold text-center bg-white text-signal focus:border-signal outline-none"
+                          value={row.systemQty ?? 0}
+                          placeholder="0"
+                          onChange={(e) => handleFieldChange(p.id, "systemQty", parseFloat(e.target.value) || 0)}
+                        />
+                      </td>
+
+                      <td className="p-2 text-center">
+                        <input
+                          type="number"
+                          step="0.01"
+                          className="w-full border border-graphite/25 rounded-sm px-1.5 py-1.5 text-xs font-mono text-center bg-white outline-none"
+                          value={row.price ?? ""}
+                          placeholder="0.00"
+                          onChange={(e) => handleFieldChange(p.id, "price", e.target.value)}
+                        />
+                      </td>
+
+                      <td className="p-2 text-[11px] leading-tight">
+                        <div className="font-semibold text-ink">{p.reportedBy?.name || "موظف الجرد"}</div>
+                        <div className="text-graphite/60 text-[10px] mt-0.5">{p.location || "رف غير محدد"}</div>
+                      </td>
+
+                      <td className="p-2 text-center sticky left-0 bg-white border-r border-graphite/15">
+                        <div className="flex items-center justify-center gap-1.5">
+                          <button
+                            type="button"
+                            disabled={busyId === p.id}
+                            onClick={() => handleApprove(p.id)}
+                            className="bg-good hover:bg-ink text-paper px-3 py-1.5 rounded-sm text-xs font-semibold transition-colors cursor-pointer inline-flex items-center gap-1 whitespace-nowrap disabled:opacity-50"
+                            title="اعتماد المادة وإضافتها للنظام"
+                          >
+                            <Check className="w-3.5 h-3.5" />
+                            <span>{busyId === p.id ? "جارٍ..." : "اعتماد"}</span>
+                          </button>
+
+                          <button
+                            type="button"
+                            disabled={busyId === p.id}
+                            onClick={() => setItemToReject({ ...p, displayName: row.name || p.name || p.barcode })}
+                            className="bg-white hover:bg-warn/10 text-warn border border-warn/40 px-2.5 py-1.5 rounded-sm text-xs font-semibold transition-colors cursor-pointer inline-flex items-center gap-1 whitespace-nowrap disabled:opacity-50"
+                            title="رفض المادة"
+                          >
+                            <X className="w-3.5 h-3.5" />
+                            <span>رفض</span>
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  );
+                })}
 
               {!loading && items.length === 0 && (
                 <tr>
-                  <td colSpan={13} className="p-8 text-center text-graphite/50 text-sm">
-                    🎉 لا توجد مواد معلقة قيد المراجعة حالياً. كافة قراءات الجرد متطابقة ومسجلة مع قاعدة البيانات!
+                  <td colSpan={13} className="p-10 text-center text-graphite/55 text-sm">
+                    <div className="inline-flex flex-col items-center gap-2">
+                      <CheckCircle2 className="w-7 h-7 text-good/70" />
+                      <span>لا توجد مواد معلقة قيد المراجعة حالياً. كافة قراءات الجرد متطابقة مع قاعدة البيانات.</span>
+                    </div>
                   </td>
                 </tr>
               )}
@@ -346,36 +379,52 @@ export default function PendingItems() {
         </div>
       </div>
 
-      {/* Full Photo Modal Preview */}
-      {selectedPhoto && (
-        <div className="fixed inset-0 bg-ink/80 backdrop-blur-xs z-[100] flex items-center justify-center p-4">
-          <div className="bg-white rounded-md p-3 shadow-2xl max-w-lg w-full space-y-3 relative text-right" dir="rtl">
-            <div className="flex items-center justify-between border-b border-graphite/15 pb-2">
-              <h3 className="font-bold text-xs md:text-sm text-ink flex items-center gap-1.5">
-                <span>📸 معاينة صورة المادة والباركود المرفقة</span>
-              </h3>
+      {/* Reject Confirmation Modal (iFrame-safe) */}
+      {itemToReject && (
+        <div className="fixed inset-0 bg-ink/75 backdrop-blur-xs z-[100] flex items-center justify-center p-4 animate-fade-in" dir="rtl">
+          <div className="bg-white rounded-sm border border-warn/30 shadow-2xl max-w-sm w-full p-5 space-y-4">
+            <div className="flex items-center gap-3 text-warn">
+              <div className="w-10 h-10 rounded-sm bg-warn/10 flex items-center justify-center shrink-0">
+                <AlertTriangle className="w-5 h-5" />
+              </div>
+              <div>
+                <h3 className="font-bold text-sm text-ink">تأكيد رفض المادة</h3>
+                <p className="text-xs text-graphite/60">سيتم استبعاد هذا السجل من قائمة الانتظار</p>
+              </div>
+            </div>
+            <div className="bg-canvas p-3 rounded-sm border border-graphite/15 text-xs">
+              <div className="font-semibold text-ink">{itemToReject.displayName}</div>
+              <div className="font-mono text-graphite/65 mt-1">الباركود: {itemToReject.barcode}</div>
+            </div>
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-graphite/10">
               <button
-                onClick={() => setSelectedPhoto(null)}
-                className="text-graphite/50 hover:text-ink font-bold text-lg cursor-pointer"
+                type="button"
+                onClick={() => setItemToReject(null)}
+                disabled={busyId === itemToReject.id}
+                className="px-4 py-2 text-xs font-semibold border border-graphite/25 rounded-sm hover:bg-graphite/5 cursor-pointer"
               >
-                ✕
+                إلغاء
               </button>
-            </div>
-
-            <div className="max-h-[75vh] overflow-hidden rounded border border-graphite/20 bg-graphite/5 flex items-center justify-center">
-              <img src={selectedPhoto} alt="صورة مكبرة" className="max-h-[70vh] w-auto object-contain" />
-            </div>
-
-            <div className="flex justify-end">
               <button
-                onClick={() => setSelectedPhoto(null)}
-                className="bg-ink text-paper px-4 py-1.5 rounded text-xs font-bold cursor-pointer"
+                type="button"
+                onClick={handleRejectConfirm}
+                disabled={busyId === itemToReject.id}
+                className="bg-warn hover:bg-ink text-paper px-4 py-2 rounded-sm text-xs font-semibold transition-colors cursor-pointer"
               >
-                إغلاق ✕
+                {busyId === itemToReject.id ? "جارٍ الرفض..." : "تأكيد الرفض"}
               </button>
             </div>
           </div>
         </div>
+      )}
+
+      {/* Full Zoomable Photo Preview */}
+      {photoPreview && (
+        <PhotoPreviewModal
+          items={photoPreview.items}
+          initialIndex={photoPreview.initialIndex}
+          onClose={() => setPhotoPreview(null)}
+        />
       )}
     </div>
   );

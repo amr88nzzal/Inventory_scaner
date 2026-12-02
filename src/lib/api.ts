@@ -213,4 +213,45 @@ export const api = {
     document.body.removeChild(link);
     URL.revokeObjectURL(url);
   },
+
+  listAuditReports: (params?: { phase?: string; warehouseId?: string }) => {
+    const search = new URLSearchParams();
+    if (params?.phase) search.set("phase", params.phase);
+    if (params?.warehouseId) search.set("warehouseId", params.warehouseId);
+    const qs = search.toString();
+    return request(`/audit-reports${qs ? `?${qs}` : ""}`);
+  },
+  getAuditReport: (taskId: string) => request(`/audit-reports/${encodeURIComponent(taskId)}`),
+  downloadAuditReport: async (
+    taskId: string,
+    format: "xlsx" | "csv",
+    mode: "summary" | "detailed" = "summary",
+    taskNumber?: string
+  ) => {
+    const token = getToken();
+    const qs = new URLSearchParams({ format, mode }).toString();
+    const path = `/audit-reports/${encodeURIComponent(taskId)}/export?${qs}`;
+    const res = await fetch(`${API_BASE_URL}${path}`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      if (res.status === 401) {
+        handleUnauthorizedResponse(path);
+      }
+      throw new Error(formatApiError(res.status, body));
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    const safeName = (taskNumber || taskId).replace(/[^\w\u0600-\u06FF-]+/g, "_");
+    const suffix = format === "csv" ? `-${mode}` : "";
+    link.href = url;
+    link.download = `audit-report-${safeName}${suffix}.${format}`;
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  },
 };
+
