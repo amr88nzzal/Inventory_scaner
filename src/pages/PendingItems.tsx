@@ -208,23 +208,26 @@ export default function PendingItems() {
                       <td className="p-2 text-center font-mono font-semibold text-graphite/60 tabular-nums">{idx + 1}</td>
 
                       <td className="p-2 text-center">
-                        {photo ? (
-                          <button
-                            type="button"
-                            onClick={() => setPhotoPreview({ items: rowPhotos, initialIndex: 0 })}
-                            className="group relative w-14 h-14 rounded-sm border border-graphite/25 overflow-hidden bg-canvas cursor-pointer hover:border-signal transition-colors mx-auto block"
-                            title="انقر لمعاينة الصورة بالحجم الكامل والتكبير"
-                          >
-                            <img src={photo} alt="صورة المادة" referrerPolicy="no-referrer" className="w-full h-full object-cover" />
-                            <span className="absolute inset-0 bg-ink/45 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center text-white">
-                              <ZoomIn className="w-4 h-4" />
-                            </span>
-                            {rowPhotos.length > 1 && (
-                              <span className="absolute bottom-0.5 left-0.5 bg-ink/85 text-white font-mono text-[9px] px-1 rounded-xs">
-                                +{rowPhotos.length}
-                              </span>
-                            )}
-                          </button>
+                        {rowPhotos.length > 0 ? (
+                          <div className="flex items-center justify-center gap-1">
+                            {rowPhotos.map((rp, rIdx) => (
+                              <button
+                                key={rIdx}
+                                type="button"
+                                onClick={() => setPhotoPreview({ items: rowPhotos, initialIndex: rIdx })}
+                                className={`group relative ${rowPhotos.length > 1 ? "w-11 h-11" : "w-14 h-14"} rounded-sm border border-graphite/25 overflow-hidden bg-canvas cursor-pointer hover:border-signal transition-colors block shrink-0`}
+                                title={rp.title}
+                              >
+                                <img src={rp.url} alt={rp.title} referrerPolicy="no-referrer" className="w-full h-full object-cover" />
+                                <span className="absolute inset-0 bg-ink/45 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center text-white">
+                                  <ZoomIn className="w-3.5 h-3.5" />
+                                </span>
+                                <span className="absolute bottom-0 inset-x-0 bg-ink/80 text-white text-[8px] font-semibold px-0.5 truncate">
+                                  {rIdx === 0 && productUrl ? "المادة" : "الباركود"}
+                                </span>
+                              </button>
+                            ))}
+                          </div>
                         ) : (
                           <span className="inline-flex items-center justify-center w-14 h-14 rounded-sm bg-graphite/5 text-graphite/35">
                             <ImageIcon className="w-5 h-5" />

@@ -13,6 +13,8 @@ import {
   X,
 } from "lucide-react";
 import { useAuth } from "../context/AuthContext";
+import { PWAInstallButton } from "./PWAInstallButton";
+import { OfflineIndicator } from "./OfflineIndicator";
 
 export default function DashboardLayout() {
   const { user, logout } = useAuth();
@@ -65,6 +67,7 @@ export default function DashboardLayout() {
           </div>
 
           <div className="flex items-center gap-2 shrink-0">
+            <PWAInstallButton compact />
             <span className="text-xs text-white/80 font-medium max-w-[96px] truncate hidden sm:inline">
               {user?.name}
             </span>
@@ -137,7 +140,8 @@ export default function DashboardLayout() {
           })}
         </nav>
 
-        <div className="px-6 py-4 border-t border-white/10 text-sm">
+        <div className="px-6 py-4 border-t border-white/10 text-sm space-y-3">
+          <PWAInstallButton />
           <div className="flex items-center justify-between gap-2">
             <span className="text-paper font-medium truncate">{user?.name}</span>
             <span className="text-xs text-white/60 shrink-0">{roleLabel}</span>
@@ -145,7 +149,7 @@ export default function DashboardLayout() {
           <button
             type="button"
             onClick={logout}
-            className="text-white/60 hover:text-signal text-xs mt-3 inline-flex items-center gap-1.5 cursor-pointer transition-colors"
+            className="text-white/60 hover:text-signal text-xs inline-flex items-center gap-1.5 cursor-pointer transition-colors"
           >
             <LogOut className="w-3.5 h-3.5" />
             <span>تسجيل الخروج</span>
@@ -159,6 +163,7 @@ export default function DashboardLayout() {
           <Outlet />
         </div>
       </main>
+      <OfflineIndicator />
     </div>
   );
 }

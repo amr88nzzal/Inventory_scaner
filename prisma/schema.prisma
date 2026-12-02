@@ -80,14 +80,17 @@ model Location {
   label       String
 }
 
-// A unit definition for an item, e.g. { unit: "box", qtyPerUnit: 24 }
+// A unit definition for an item, e.g. { unit: "box", qtyPerUnit: 24, barcode: "628..." }
 model ItemUnit {
-  id         String @id @default(uuid())
-  item       Item   @relation(fields: [itemId], references: [id])
+  id         String  @id @default(uuid())
+  item       Item    @relation(fields: [itemId], references: [id])
   itemId     String
-  unitName   String // e.g. "قطعة", "صندوق", "كرتونة"
-  qtyPerUnit Float    // mandatory base quantity, e.g. 24
+  unitName   String  // e.g. "قطعة", "صندوق", "كرتونة"
+  qtyPerUnit Float   // mandatory base quantity, e.g. 24
   isBase     Boolean @default(false) // true for the smallest unit (e.g. "قطعة" = 1)
+  barcode    String? // optional packaging barcode for this specific unit
+
+  @@index([barcode])
 }
 
 model Item {
@@ -131,6 +134,8 @@ model AuditTask {
   showVarianceAtEnd Boolean @default(true) // admin-configurable
   generalRecountTolerancePct Decimal? @db.Decimal(10, 2) // overrides company default for this task
   aggregateAcrossLocations Boolean @default(true) // true = sum same item across locations, false = keep sequential entries
+  settledAt    DateTime?
+  settledById  String?
   createdAt    DateTime   @default(now())
 
   assignees    AuditTaskAssignee[]
@@ -166,6 +171,7 @@ model AuditRecord {
   qtyInBaseUnits  Float      // qtyInUnit * qtyPerUnit, precomputed for aggregation
   condition       String   @default("NORMAL") // NORMAL | DAMAGED
   photoUrl        String?  // required if condition = DAMAGED
+  notes           String?
   deviceTimestamp DateTime // captured on the phone, used for ordering/conflict resolution
   serverTimestamp DateTime @default(now()) // when it landed on the server (sync time)
   syncBatchId     String?  // groups records uploaded together in one sync batch

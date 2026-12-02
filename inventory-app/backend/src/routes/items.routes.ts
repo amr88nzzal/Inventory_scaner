@@ -61,35 +61,74 @@ router.get("/search", async (req, res) => {
         { barcode: { contains: q } },
         { name: { contains: q } },
         { itemCode: { contains: q } },
+        { units: { some: { barcode: { contains: q } } } },
       ],
     },
     include: { units: true, warehouse: warehouseSelect },
     take: 15,
   });
-  res.json(items);
+  const payload = items.map((item) => {
+    const matchedUnit = item.units.find((u) => u.barcode && u.barcode === q) || null;
+    return { ...item, matchedUnit };
+  });
+  res.json(payload);
 });
 
 router.get("/barcode/:barcode", async (req, res) => {
+  const code = req.params.barcode.trim();
+  const companyId = req.auth!.companyId;
+
   const item = await prisma.item.findUnique({
-    where: { companyId_barcode: { companyId: req.auth!.companyId, barcode: req.params.barcode } },
+    where: { companyId_barcode: { companyId, barcode: code } },
     include: { units: true, warehouse: warehouseSelect },
   });
-  if (!item) return res.status(404).json({ error: "not found" });
-  res.json(item);
+  if (item) {
+    return res.json({ ...item, matchedUnit: null });
+  }
+
+  // Fallback: match against packaging unit barcodes (باركود التعبئة)
+  const unitMatch = await prisma.itemUnit.findFirst({
+    where: {
+      barcode: code,
+      item: { companyId },
+    },
+    include: {
+      item: {
+        include: { units: true, warehouse: warehouseSelect },
+      },
+    },
+  });
+
+  if (!unitMatch) {
+    return res.status(404).json({ error: "not found" });
+  }
+
+  return res.json({
+    ...unitMatch.item,
+    matchedUnit: {
+      id: unitMatch.id,
+      unitName: unitMatch.unitName,
+      qtyPerUnit: unitMatch.qtyPerUnit,
+      isBase: unitMatch.isBase,
+      barcode: unitMatch.barcode,
+    },
+  });
 });
 
 const unitSchema = z.object({
-  unitName: z.string(),
+  unitName: z.string().trim().min(1),
   qtyPerUnit: z.number().positive(), // mandatory: e.g. box -> 24
   isBase: z.boolean().default(false),
+  barcode: z.string().trim().nullable().optional(),
 });
 
 const createItemSchema = z.object({
-  barcode: z.string().min(1),
-  name: z.string().min(1),
-  price: z.number().optional(),
-  supplier: z.string().optional(),
-  category: z.string().optional(),
+  barcode: z.string().trim().min(1),
+  itemCode: z.string().trim().optional(),
+  name: z.string().trim().min(1),
+  price: z.number().nonnegative().nullable().optional(),
+  supplier: z.string().trim().optional(),
+  category: z.string().trim().optional(),
   warehouseId: z.string().optional(),
   systemQty: z.number().default(0),
   recountTolerancePct: z.number().finite().min(0).max(99999999).optional(), // per-item override
@@ -115,13 +154,21 @@ router.post("/", requireRole("ADMIN"), async (req, res) => {
       companyId,
       warehouseId: data.warehouseId || null,
       barcode: data.barcode,
+      itemCode: data.itemCode,
       name: data.name,
-      price: data.price,
+      price: data.price ?? undefined,
       supplier: data.supplier,
       category: data.category,
       systemQty: data.systemQty,
       recountTolerancePct: data.recountTolerancePct,
-      units: { create: data.units },
+      units: {
+        create: data.units.map((u) => ({
+          unitName: u.unitName,
+          qtyPerUnit: u.qtyPerUnit,
+          isBase: u.isBase,
+          barcode: u.barcode?.trim() ? u.barcode.trim() : null,
+        })),
+      },
     },
     include: { units: true, warehouse: warehouseSelect },
   });
@@ -184,6 +231,9 @@ router.post("/import/csv", requireRole("ADMIN"), upload.single("file"), async (r
       systemQty: number;
       baseUnitName: string;
       itemCode?: string;
+      packUnitName?: string;
+      packQtyPerUnit?: number;
+      packBarcode?: string;
     }
 
     const results: { barcode: string; status: "created" | "skipped"; reason?: string }[] = [];
@@ -201,7 +251,7 @@ router.post("/import/csv", requireRole("ADMIN"), upload.single("file"), async (r
       }
 
       // Map columns by position dynamically:
-      // 7+ columns: Barcode | Name | Supplier | Category | SystemQty | BaseUnitName | ItemCode
+      // 7+ columns: Barcode | Name | Supplier | Category | SystemQty | BaseUnitName | ItemCode | [PackUnit] | [PackQty] | [PackBarcode]
       // 6 columns:  Barcode | Name | Supplier | SystemQty | BaseUnitName | ItemCode
       const barcode = cols[0];
       const name = cols[1];
@@ -210,6 +260,9 @@ router.post("/import/csv", requireRole("ADMIN"), upload.single("file"), async (r
       let systemQty = 0;
       let baseUnitName = "قطعة";
       let itemCode: string | undefined;
+      let packUnitName: string | undefined;
+      let packQtyPerUnit: number | undefined;
+      let packBarcode: string | undefined;
 
       if (cols.length >= 7) {
         supplier = cols[2] || undefined;
@@ -217,6 +270,10 @@ router.post("/import/csv", requireRole("ADMIN"), upload.single("file"), async (r
         systemQty = cols[4] ? parseFloat(cols[4]) || 0 : 0;
         baseUnitName = cols[5] || "قطعة";
         itemCode = cols[6] || undefined;
+        packUnitName = cols[7] || undefined;
+        const parsedPackQty = cols[8] ? parseFloat(cols[8]) : NaN;
+        packQtyPerUnit = Number.isFinite(parsedPackQty) && parsedPackQty > 0 ? parsedPackQty : undefined;
+        packBarcode = cols[9] || undefined;
       } else {
         supplier = cols[2] || undefined;
         systemQty = cols[3] ? parseFloat(cols[3]) || 0 : 0;
@@ -243,6 +300,9 @@ router.post("/import/csv", requireRole("ADMIN"), upload.single("file"), async (r
         systemQty,
         baseUnitName,
         itemCode,
+        packUnitName,
+        packQtyPerUnit,
+        packBarcode,
       });
     }
 
@@ -271,9 +331,9 @@ router.post("/import/csv", requireRole("ADMIN"), upload.single("file"), async (r
     }
 
     if (itemsToCreate.length > 0) {
-      const unitByBarcode = new Map<string, string>();
+      const rowByBarcode = new Map<string, ParsedItemRow>();
       for (const row of itemsToCreate) {
-        unitByBarcode.set(row.barcode, row.baseUnitName);
+        rowByBarcode.set(row.barcode, row);
       }
 
       const createdBarcodes = new Set<string>();
@@ -305,14 +365,35 @@ router.post("/import/csv", requireRole("ADMIN"), upload.single("file"), async (r
 
           const newItemRecords = createdItems.filter((it) => !existingBarcodes.has(it.barcode));
           if (newItemRecords.length > 0) {
-            await tx.itemUnit.createMany({
-              data: newItemRecords.map((it) => ({
+            const unitRows: Array<{
+              itemId: string;
+              unitName: string;
+              qtyPerUnit: number;
+              isBase: boolean;
+              barcode: string | null;
+            }> = [];
+
+            for (const it of newItemRecords) {
+              const parsedRow = rowByBarcode.get(it.barcode);
+              unitRows.push({
                 itemId: it.id,
-                unitName: unitByBarcode.get(it.barcode) || "قطعة",
+                unitName: parsedRow?.baseUnitName || "قطعة",
                 qtyPerUnit: 1,
                 isBase: true,
-              })),
-            });
+                barcode: null,
+              });
+              if (parsedRow?.packUnitName && parsedRow?.packQtyPerUnit) {
+                unitRows.push({
+                  itemId: it.id,
+                  unitName: parsedRow.packUnitName,
+                  qtyPerUnit: parsedRow.packQtyPerUnit,
+                  isBase: false,
+                  barcode: parsedRow.packBarcode || null,
+                });
+              }
+            }
+
+            await tx.itemUnit.createMany({ data: unitRows });
             for (const it of newItemRecords) {
               createdBarcodes.add(it.barcode);
             }
@@ -342,13 +423,15 @@ router.post("/import/csv", requireRole("ADMIN"), upload.single("file"), async (r
 });
 
 const updateItemSchema = z.object({
-  name: z.string().optional(),
-  supplier: z.string().optional(),
-  category: z.string().optional(),
-  itemCode: z.string().optional(),
-  barcode: z.string().optional(),
+  name: z.string().trim().min(1).optional(),
+  supplier: z.string().trim().nullable().optional(),
+  category: z.string().trim().nullable().optional(),
+  itemCode: z.string().trim().nullable().optional(),
+  barcode: z.string().trim().min(1).optional(),
+  price: z.number().nonnegative().nullable().optional(),
   warehouseId: z.string().nullable().optional(),
   systemQty: z.number().optional(),
+  units: z.array(unitSchema).min(1).optional(),
 });
 
 router.patch("/:id", requireRole("ADMIN"), async (req, res) => {
@@ -371,10 +454,25 @@ router.patch("/:id", requireRole("ADMIN"), async (req, res) => {
       if (!wh) return res.status(400).json({ error: "invalid warehouseId" });
     }
 
-    const updated = await prisma.item.update({
-      where: { id: existing.id },
-      data: parsed.data,
-      include: { units: true, warehouse: warehouseSelect },
+    const { units, ...itemFields } = parsed.data;
+    const updated = await prisma.$transaction(async (tx) => {
+      if (units) {
+        await tx.itemUnit.deleteMany({ where: { itemId: existing.id } });
+        await tx.itemUnit.createMany({
+          data: units.map((u) => ({
+            itemId: existing.id,
+            unitName: u.unitName,
+            qtyPerUnit: u.qtyPerUnit,
+            isBase: u.isBase,
+            barcode: u.barcode?.trim() ? u.barcode.trim() : null,
+          })),
+        });
+      }
+      return tx.item.update({
+        where: { id: existing.id },
+        data: itemFields,
+        include: { units: true, warehouse: warehouseSelect },
+      });
     });
     res.json(updated);
   } catch (err: any) {

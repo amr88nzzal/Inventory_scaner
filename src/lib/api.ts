@@ -179,6 +179,7 @@ export const api = {
   getBarcodeItem: (barcode: string) => request(`/items/barcode/${encodeURIComponent(barcode)}`),
   searchItems: (query: string) => request(`/items/search?q=${encodeURIComponent(query)}`),
   recordScan: (payload: object) => request("/audit-records", { method: "POST", body: JSON.stringify(payload) }),
+  syncScans: (records: object[]) => request("/audit-records/sync", { method: "POST", body: JSON.stringify({ records }) }),
   updateScanRecord: (id: string, payload: object) => request(`/audit-records/${id}`, { method: "PATCH", body: JSON.stringify(payload) }),
   deleteScanRecord: (id: string) => request(`/audit-records/${id}`, { method: "DELETE" }),
   getRecentScans: (taskId: string) => request(`/audit-records/task/${taskId}/recent?limit=50`),
@@ -222,10 +223,15 @@ export const api = {
     return request(`/audit-reports${qs ? `?${qs}` : ""}`);
   },
   getAuditReport: (taskId: string) => request(`/audit-reports/${encodeURIComponent(taskId)}`),
+  settleAuditReport: (taskId: string, zeroUnscanned = false) =>
+    request(`/audit-reports/${encodeURIComponent(taskId)}/settle`, {
+      method: "POST",
+      body: JSON.stringify({ zeroUnscanned }),
+    }),
   downloadAuditReport: async (
     taskId: string,
     format: "xlsx" | "csv",
-    mode: "summary" | "detailed" = "summary",
+    mode: "summary" | "detailed" | "unscanned" = "summary",
     taskNumber?: string
   ) => {
     const token = getToken();

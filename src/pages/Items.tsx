@@ -1,5 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, Database, Download, Lock, Pencil, Search, Trash2, Upload, X } from "lucide-react";
+import { AlertTriangle, Database, Download, Lock, Pencil, Plus, Search, Trash2, Upload, X } from "lucide-react";
 import { api } from "../lib/api";
 import { useAuth } from "../context/AuthContext";
 
@@ -20,6 +20,7 @@ export default function Items() {
 
   const [importResult, setImportResult] = useState<{ type: "success" | "error"; text: string } | null>(null);
   const [showDbImport, setShowDbImport] = useState(false);
+  const [showCreateModal, setShowCreateModal] = useState(false);
   const [editingItem, setEditingItem] = useState<any | null>(null);
   const [itemToDelete, setItemToDelete] = useState<any | null>(null);
   const [deletingItem, setDeletingItem] = useState(false);
@@ -58,11 +59,15 @@ export default function Items() {
     return items.filter((it) => {
       if (categoryFilter && it.category !== categoryFilter) return false;
       if (!q) return true;
+      const unitBarcodeMatch = Array.isArray(it.units)
+        ? it.units.some((u: any) => (u.barcode || "").toLowerCase().includes(q))
+        : false;
       return (
         (it.name || "").toLowerCase().includes(q) ||
         (it.barcode || "").toLowerCase().includes(q) ||
         (it.itemCode || "").toLowerCase().includes(q) ||
-        (it.supplier || "").toLowerCase().includes(q)
+        (it.supplier || "").toLowerCase().includes(q) ||
+        unitBarcodeMatch
       );
     });
   }, [items, searchQuery, categoryFilter]);
@@ -75,11 +80,11 @@ export default function Items() {
 
   function downloadSampleCsv() {
     const csvContent =
-      "الباركود;الاسم;المورد;المجموعة/الفئة;الرصيد النظري;الوحدة الأساسية;رمز المادة\n" +
-      "6253005320152;بسكويت شوكولاتة 200 غرام;شركة الغذاء العربي;البسكويت والحلويات;32;كرتونة;1011\n" +
-      "6253005320169;بسكويت مالح 200 غرام;شركة الغذاء العربي;البسكويت والحلويات;0;كرتونة;1011\n" +
-      "6281034904807;مياه معدنية طبيعية 330 مل;مصنع مياه الهناء;المشروبات والعصائر;150;صندوق;2055\n" +
-      "6281034911522;عصير برتقال طبيعي 1 لتر;مصنع مياه الهناء;المشروبات والعصائر;32;صندوق;2055";
+      "الباركود;الاسم;المورد;المجموعة/الفئة;الرصيد النظري;الوحدة الأساسية;رمز المادة;وحدة التعبئة;معامل التعبئة;باركود التعبئة\n" +
+      "6253005320152;بسكويت شوكولاتة 200 غرام;شركة الغذاء العربي;البسكويت والحلويات;32;قطعة;1011;كرتونة;24;6253005320999\n" +
+      "6253005320169;بسكويت مالح 200 غرام;شركة الغذاء العربي;البسكويت والحلويات;0;قطعة;1011;;;\n" +
+      "6281034904807;مياه معدنية طبيعية 330 مل;مصنع مياه الهناء;المشروبات والعصائر;150;عبوة;2055;صندوق;40;6281034904999\n" +
+      "6281034911522;عصير برتقال طبيعي 1 لتر;مصنع مياه الهناء;المشروبات والعصائر;32;علبة;2055;كرتونة;12;6281034911999";
 
     const blob = new Blob(["\uFEFF" + csvContent], { type: "text/csv;charset=utf-8;" });
     const url = URL.createObjectURL(blob);
@@ -204,6 +209,15 @@ export default function Items() {
                   </select>
                 </div>
               )}
+
+              <button
+                type="button"
+                onClick={() => setShowCreateModal(true)}
+                className="bg-signal text-paper px-4 py-2 rounded-sm text-xs sm:text-sm hover:bg-ink transition-colors font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+              >
+                <Plus className="w-4 h-4" />
+                <span>إضافة صنف</span>
+              </button>
 
               <label
                 className={`bg-ink text-paper px-4 py-2 rounded-sm text-xs sm:text-sm cursor-pointer hover:bg-signal transition-colors font-semibold inline-flex items-center gap-1.5 whitespace-nowrap ${
@@ -337,8 +351,9 @@ export default function Items() {
                 <th className="px-4 py-2.5 font-semibold">المستودع</th>
                 <th className="px-4 py-2.5 font-semibold">المورد</th>
                 <th className="px-4 py-2.5 font-semibold">المجموعة / الفئة</th>
+                <th className="px-4 py-2.5 font-semibold text-center">السعر</th>
                 <th className="px-4 py-2.5 font-semibold text-center">الرصيد النظري</th>
-                <th className="px-4 py-2.5 font-semibold">الوحدات</th>
+                <th className="px-4 py-2.5 font-semibold">الوحدات وباركود التعبئة</th>
                 {isAdmin && <th className="px-4 py-2.5 font-semibold text-center">الإجراءات</th>}
               </tr>
             </thead>
@@ -346,7 +361,7 @@ export default function Items() {
               {loading &&
                 Array.from({ length: 6 }).map((_, i) => (
                   <tr key={i} className="animate-pulse">
-                    <td colSpan={isAdmin ? 9 : 8} className="px-4 py-3">
+                    <td colSpan={isAdmin ? 10 : 9} className="px-4 py-3">
                       <div className="h-4 bg-graphite/10 rounded-sm w-full" />
                     </td>
                   </tr>
@@ -367,9 +382,32 @@ export default function Items() {
                     </td>
                     <td className="px-4 py-2.5 text-graphite/70 text-xs">{it.supplier || "—"}</td>
                     <td className="px-4 py-2.5 text-graphite/75 text-xs">{it.category || "—"}</td>
+                    <td className="px-4 py-2.5 font-mono text-xs text-center tabular-nums text-graphite/80">
+                      {it.price != null ? Number(it.price).toFixed(2) : "—"}
+                    </td>
                     <td className="px-4 py-2.5 font-mono font-bold text-ink text-center tabular-nums">{it.systemQty}</td>
-                    <td className="px-4 py-2.5 text-xs text-graphite/65">
-                      {it.units?.map((u: any) => `${u.unitName} (${u.qtyPerUnit})`).join("، ")}
+                    <td className="px-4 py-2.5 text-xs text-graphite/75">
+                      <div className="flex flex-wrap gap-1.5">
+                        {it.units?.map((u: any, idx: number) => (
+                          <span
+                            key={u.id || idx}
+                            className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded-xs border text-[11px] ${
+                              u.isBase
+                                ? "bg-canvas border-graphite/15 text-ink"
+                                : "bg-signal/5 border-signal/20 text-ink"
+                            }`}
+                          >
+                            <span>
+                              {u.unitName} ({u.qtyPerUnit})
+                            </span>
+                            {u.barcode && (
+                              <span className="font-mono text-[10px] text-signal font-semibold">
+                                · {u.barcode}
+                              </span>
+                            )}
+                          </span>
+                        ))}
+                      </div>
                     </td>
                     {isAdmin && (
                       <td className="px-4 py-2.5 text-center whitespace-nowrap">
@@ -399,7 +437,7 @@ export default function Items() {
 
               {!loading && filteredItems.length === 0 && (
                 <tr>
-                  <td colSpan={isAdmin ? 9 : 8} className="px-4 py-12 text-center text-graphite/55 text-sm">
+                  <td colSpan={isAdmin ? 10 : 9} className="px-4 py-12 text-center text-graphite/55 text-sm">
                     {items.length === 0
                       ? "لا توجد أصناف مسجلة بعد. قم باستيراد ملف CSV للبدء."
                       : "لا توجد أصناف تطابق معايير البحث الحالية."}
@@ -423,8 +461,20 @@ export default function Items() {
         )}
       </div>
 
+      {isAdmin && showCreateModal && (
+        <ItemFormModal
+          warehouses={warehouses}
+          defaultWarehouseId={selectedWarehouseId}
+          onClose={() => setShowCreateModal(false)}
+          onSaved={() => {
+            setShowCreateModal(false);
+            load();
+          }}
+        />
+      )}
+
       {isAdmin && editingItem && (
-        <EditItemModal
+        <ItemFormModal
           item={editingItem}
           warehouses={warehouses}
           onClose={() => setEditingItem(null)}
@@ -523,42 +573,142 @@ export default function Items() {
   );
 }
 
-function EditItemModal({
+interface UnitDraft {
+  unitName: string;
+  qtyPerUnit: number;
+  isBase: boolean;
+  barcode: string;
+}
+
+function ItemFormModal({
   item,
   warehouses,
+  defaultWarehouseId = "",
   onClose,
   onSaved,
 }: {
-  item: any;
+  item?: any;
   warehouses: any[];
+  defaultWarehouseId?: string;
   onClose: () => void;
   onSaved: () => void;
 }) {
+  const isEdit = Boolean(item?.id);
   const [form, setForm] = useState({
-    name: item.name || "",
-    supplier: item.supplier || "",
-    category: item.category || "",
-    itemCode: item.itemCode || "",
-    barcode: item.barcode || "",
-    systemQty: item.systemQty !== undefined ? item.systemQty : 0,
-    warehouseId: item.warehouseId || "",
+    name: item?.name || "",
+    supplier: item?.supplier || "",
+    category: item?.category || "",
+    itemCode: item?.itemCode || "",
+    barcode: item?.barcode || "",
+    price: item?.price != null ? String(item.price) : "",
+    systemQty: item?.systemQty !== undefined ? item.systemQty : 0,
+    warehouseId: item?.warehouseId || defaultWarehouseId || "",
   });
+
+  const [units, setUnits] = useState<UnitDraft[]>(() => {
+    if (Array.isArray(item?.units) && item.units.length > 0) {
+      return item.units.map((u: any) => ({
+        unitName: u.unitName || "قطعة",
+        qtyPerUnit: Number(u.qtyPerUnit) || 1,
+        isBase: Boolean(u.isBase),
+        barcode: u.barcode || "",
+      }));
+    }
+    return [{ unitName: "قطعة", qtyPerUnit: 1, isBase: true, barcode: "" }];
+  });
+
   const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  function addPackagingUnit() {
+    setUnits((prev) => [
+      ...prev,
+      { unitName: "كرتونة", qtyPerUnit: 12, isBase: false, barcode: "" },
+    ]);
+  }
+
+  function updateUnit(idx: number, patch: Partial<UnitDraft>) {
+    setUnits((prev) =>
+      prev.map((u, i) => {
+        if (i !== idx) {
+          return patch.isBase ? { ...u, isBase: false } : u;
+        }
+        return { ...u, ...patch };
+      })
+    );
+  }
+
+  function removeUnit(idx: number) {
+    setUnits((prev) => {
+      if (prev.length <= 1) return prev;
+      const filtered = prev.filter((_, i) => i !== idx);
+      if (!filtered.some((u) => u.isBase)) {
+        filtered[0] = { ...filtered[0], isBase: true };
+      }
+      return filtered;
+    });
+  }
 
   async function handleSubmit(e: React.FormEvent) {
     e.preventDefault();
     setSaving(true);
     setError(null);
+
+    const sanitizedUnits = units
+      .map((u) => ({
+        unitName: u.unitName.trim(),
+        qtyPerUnit: Number(u.qtyPerUnit),
+        isBase: u.isBase,
+        barcode: u.barcode.trim() || null,
+      }))
+      .filter((u) => u.unitName.length > 0 && u.qtyPerUnit > 0);
+
+    if (sanitizedUnits.length === 0) {
+      setError("يرجى تعريف وحدة قياس واحدة صالحة على الأقل.");
+      setSaving(false);
+      return;
+    }
+
+    if (!sanitizedUnits.some((u) => u.isBase)) {
+      sanitizedUnits[0].isBase = true;
+    }
+
+    const parsedPrice = form.price.trim() === "" ? null : Number(form.price);
+    if (parsedPrice !== null && (!Number.isFinite(parsedPrice) || parsedPrice < 0)) {
+      setError("يرجى إدخال سعر صالح (أكبر من أو يساوي صفر).");
+      setSaving(false);
+      return;
+    }
+
     try {
-      await api.updateItem(item.id, {
-        ...form,
-        systemQty: Number(form.systemQty),
-        warehouseId: form.warehouseId || null,
-      });
+      if (isEdit) {
+        await api.updateItem(item.id, {
+          name: form.name.trim(),
+          supplier: form.supplier.trim() || null,
+          category: form.category.trim() || null,
+          itemCode: form.itemCode.trim() || null,
+          barcode: form.barcode.trim(),
+          price: parsedPrice,
+          systemQty: Number(form.systemQty) || 0,
+          warehouseId: form.warehouseId || null,
+          units: sanitizedUnits,
+        });
+      } else {
+        await api.createItem({
+          name: form.name.trim(),
+          supplier: form.supplier.trim() || undefined,
+          category: form.category.trim() || undefined,
+          itemCode: form.itemCode.trim() || undefined,
+          barcode: form.barcode.trim(),
+          price: parsedPrice ?? undefined,
+          systemQty: Number(form.systemQty) || 0,
+          warehouseId: form.warehouseId || undefined,
+          units: sanitizedUnits,
+        });
+      }
       onSaved();
     } catch (err: any) {
-      setError(err.message || "حدث خطأ أثناء حفظ التعديلات");
+      setError(err.message || "حدث خطأ أثناء حفظ بيانات الصنف");
     } finally {
       setSaving(false);
     }
@@ -566,9 +716,11 @@ function EditItemModal({
 
   return (
     <div className="fixed inset-0 bg-ink/50 backdrop-blur-xs flex items-center justify-center z-50 p-4" dir="rtl">
-      <div className="bg-white rounded-sm border border-graphite/20 shadow-xl max-w-lg w-full p-6 animate-fade-in">
+      <div className="bg-white rounded-sm border border-graphite/20 shadow-xl max-w-2xl w-full p-6 max-h-[92vh] overflow-y-auto animate-fade-in">
         <div className="flex items-center justify-between mb-4 pb-2 border-b border-graphite/10">
-          <h3 className="font-display text-lg font-bold text-ink">تعديل بيانات الصنف والكمية</h3>
+          <h3 className="font-display text-lg font-bold text-ink">
+            {isEdit ? "تعديل بيانات الصنف والوحدات" : "إضافة صنف جديد"}
+          </h3>
           <button type="button" onClick={onClose} className="text-graphite/50 hover:text-ink cursor-pointer">
             <X className="w-5 h-5" />
           </button>
@@ -577,7 +729,7 @@ function EditItemModal({
 
         <form onSubmit={handleSubmit} className="space-y-4">
           <div>
-            <label className="block text-xs font-semibold text-graphite/70 mb-1">اسم الصنف</label>
+            <label className="block text-xs font-semibold text-graphite/70 mb-1">اسم الصنف *</label>
             <input
               type="text"
               required
@@ -587,9 +739,9 @@ function EditItemModal({
             />
           </div>
 
-          <div className="grid grid-cols-2 gap-3">
+          <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
             <div>
-              <label className="block text-xs font-semibold text-graphite/70 mb-1">الرصيد النظري (الكمية)</label>
+              <label className="block text-xs font-semibold text-graphite/70 mb-1">الرصيد النظري</label>
               <input
                 type="number"
                 step="any"
@@ -597,6 +749,18 @@ function EditItemModal({
                 className="w-full border border-graphite/25 rounded-sm px-3 py-2 text-sm font-mono font-bold text-signal focus:border-signal outline-none"
                 value={form.systemQty}
                 onChange={(e) => setForm({ ...form, systemQty: parseFloat(e.target.value) || 0 })}
+              />
+            </div>
+            <div>
+              <label className="block text-xs font-semibold text-graphite/70 mb-1">السعر (للوحدة الأساسية)</label>
+              <input
+                type="number"
+                step="0.01"
+                min="0"
+                placeholder="0.00"
+                className="w-full border border-graphite/25 rounded-sm px-3 py-2 text-sm font-mono focus:border-signal outline-none"
+                value={form.price}
+                onChange={(e) => setForm({ ...form, price: e.target.value })}
               />
             </div>
             <div>
@@ -627,7 +791,7 @@ function EditItemModal({
               />
             </div>
             <div>
-              <label className="block text-xs font-semibold text-graphite/70 mb-1">الباركود</label>
+              <label className="block text-xs font-semibold text-graphite/70 mb-1">الباركود الأساسي *</label>
               <input
                 type="text"
                 required
@@ -659,6 +823,88 @@ function EditItemModal({
             </div>
           </div>
 
+          {/* Multi-unit & Packaging Barcodes Section */}
+          <div className="border border-graphite/15 rounded-sm bg-canvas p-3.5 space-y-2.5">
+            <div className="flex items-center justify-between">
+              <div>
+                <h4 className="text-xs font-bold text-ink">وحدات القياس وباركود التعبئة</h4>
+                <p className="text-[11px] text-graphite/60">
+                  أضف وحدات كبرى (مثل الكرتونة أو الصندوق) مع معامل التحويل وباركود التعبئة للتعرف التلقائي عند المسح.
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={addPackagingUnit}
+                className="bg-ink text-paper hover:bg-signal transition-colors px-2.5 py-1.5 rounded-sm text-xs font-semibold inline-flex items-center gap-1 cursor-pointer shrink-0"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>إضافة وحدة تعبئة</span>
+              </button>
+            </div>
+
+            <div className="space-y-2">
+              {units.map((u, idx) => (
+                <div key={idx} className="grid grid-cols-12 gap-2 items-center bg-white border border-graphite/15 rounded-sm p-2">
+                  <div className="col-span-3">
+                    <label className="block text-[10px] text-graphite/65 mb-0.5">اسم الوحدة</label>
+                    <input
+                      type="text"
+                      required
+                      value={u.unitName}
+                      onChange={(e) => updateUnit(idx, { unitName: e.target.value })}
+                      placeholder="كرتونة..."
+                      className="w-full border border-graphite/25 rounded-sm px-2 py-1 text-xs font-semibold focus:border-signal outline-none"
+                    />
+                  </div>
+                  <div className="col-span-3">
+                    <label className="block text-[10px] text-graphite/65 mb-0.5">معامل التعبئة</label>
+                    <input
+                      type="number"
+                      step="any"
+                      min="0.01"
+                      required
+                      disabled={u.isBase}
+                      value={u.isBase ? 1 : u.qtyPerUnit}
+                      onChange={(e) => updateUnit(idx, { qtyPerUnit: parseFloat(e.target.value) || 1 })}
+                      className="w-full border border-graphite/25 rounded-sm px-2 py-1 text-xs font-mono text-center focus:border-signal outline-none disabled:bg-canvas"
+                    />
+                  </div>
+                  <div className="col-span-4">
+                    <label className="block text-[10px] text-graphite/65 mb-0.5">باركود التعبئة (اختياري)</label>
+                    <input
+                      type="text"
+                      value={u.barcode}
+                      onChange={(e) => updateUnit(idx, { barcode: e.target.value })}
+                      placeholder="628..."
+                      className="w-full border border-graphite/25 rounded-sm px-2 py-1 text-xs font-mono focus:border-signal outline-none"
+                    />
+                  </div>
+                  <div className="col-span-2 flex items-center justify-end gap-1.5 pt-3">
+                    <label className="inline-flex items-center gap-1 text-[10px] font-semibold text-graphite cursor-pointer" title="وحدة أساسية">
+                      <input
+                        type="radio"
+                        name="baseUnit"
+                        checked={u.isBase}
+                        onChange={() => updateUnit(idx, { isBase: true, qtyPerUnit: 1 })}
+                      />
+                      <span>أساسية</span>
+                    </label>
+                    {units.length > 1 && !u.isBase && (
+                      <button
+                        type="button"
+                        onClick={() => removeUnit(idx)}
+                        className="text-warn hover:bg-warn/10 p-1 rounded-sm cursor-pointer"
+                        title="حذف الوحدة"
+                      >
+                        <Trash2 className="w-3.5 h-3.5" />
+                      </button>
+                    )}
+                  </div>
+                </div>
+              ))}
+            </div>
+          </div>
+
           <div className="flex gap-2 pt-4 border-t border-graphite/10 mt-6 justify-end">
             <button
               type="button"
@@ -672,7 +918,7 @@ function EditItemModal({
               disabled={saving}
               className="px-4 py-2 bg-ink text-paper rounded-sm text-sm hover:bg-signal transition-colors disabled:opacity-50 cursor-pointer font-semibold"
             >
-              {saving ? "جارٍ الحفظ..." : "حفظ التعديلات"}
+              {saving ? "جارٍ الحفظ..." : isEdit ? "حفظ التعديلات" : "إضافة الصنف"}
             </button>
           </div>
         </form>

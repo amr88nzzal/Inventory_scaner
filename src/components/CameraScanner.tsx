@@ -1,15 +1,25 @@
 import React, { useEffect, useRef, useState } from "react";
 import { Html5Qrcode } from "html5-qrcode";
-import { AlertTriangle, Camera, CheckCircle2, X } from "lucide-react";
+import { AlertTriangle, Camera, CheckCircle2, Plus, WifiOff, X } from "lucide-react";
 import { playSuccessBeep, playErrorBeep } from "../lib/audio";
 import { api } from "../lib/api";
+import { enqueueOfflineScan, lookupCachedBarcode } from "../lib/offlineQueue";
 
 interface CameraScannerProps {
   taskId: string;
   activeShelf: string;
   assignedWarehouseName: string;
   onScanDone: () => void;
+  onUnknownBarcode?: (barcode: string) => void;
   onClose: () => void;
+}
+
+interface LastScannedBanner {
+  barcode: string;
+  name?: string;
+  unitSummary?: string;
+  status: "SUCCESS" | "OFFLINE_QUEUED" | "UNKNOWN" | "ERROR";
+  time: string;
 }
 
 export default function CameraScanner({
@@ -17,11 +27,12 @@ export default function CameraScanner({
   activeShelf,
   assignedWarehouseName,
   onScanDone,
+  onUnknownBarcode,
   onClose,
 }: CameraScannerProps) {
   const [cameraState, setCameraState] = useState<"INITIALIZING" | "SCANNING" | "ERROR">("INITIALIZING");
   const [errorMessage, setErrorMessage] = useState("");
-  const [lastScanned, setLastScanned] = useState<{ barcode: string; name?: string; status: "SUCCESS" | "ERROR"; time: string } | null>(null);
+  const [lastScanned, setLastScanned] = useState<LastScannedBanner | null>(null);
   const [cameras, setCameras] = useState<Array<{ id: string; label: string }>>([]);
   const [selectedCameraId, setSelectedCameraId] = useState<string>("");
 
@@ -41,7 +52,9 @@ export default function CameraScanner({
         const devices = await Html5Qrcode.getCameras().catch(() => []);
         if (devices && devices.length > 0) {
           setCameras(devices);
-          const backCam = devices.find((d) => d.label.toLowerCase().includes("back") || d.label.toLowerCase().includes("environment"));
+          const backCam = devices.find(
+            (d) => d.label.toLowerCase().includes("back") || d.label.toLowerCase().includes("environment")
+          );
           setSelectedCameraId(backCam ? backCam.id : devices[0].id);
         }
 
@@ -59,14 +72,10 @@ export default function CameraScanner({
           aspectRatio: 1.777778,
         };
 
-        const cameraConfig = devices && devices.length > 0 ? { deviceId: { exact: devices[0].id } } : { facingMode: "environment" };
+        const cameraConfig =
+          devices && devices.length > 0 ? { deviceId: { exact: devices[0].id } } : { facingMode: "environment" };
 
-        await qrCodeInstance.start(
-          cameraConfig,
-          config,
-          handleBarCodeDetected,
-          () => {}
-        );
+        await qrCodeInstance.start(cameraConfig, config, handleBarCodeDetected, () => {});
 
         if (isMounted) {
           setCameraState("SCANNING");
@@ -89,7 +98,9 @@ export default function CameraScanner({
           if (isMounted) {
             setCameraState("ERROR");
             setErrorMessage(
-              fallbackErr?.message || err?.message || "لم نتمكن من الوصول لكاميرا الهاتف. يرجى السماح لصلاحية الكاميرا بالمتصفح."
+              fallbackErr?.message ||
+                err?.message ||
+                "لم نتمكن من الوصول لكاميرا الهاتف. يرجى السماح لصلاحية الكاميرا بالمتصفح."
             );
           }
         }
@@ -102,9 +113,12 @@ export default function CameraScanner({
       isMounted = false;
       if (html5QrcodeRef.current) {
         if (html5QrcodeRef.current.isScanning) {
-          html5QrcodeRef.current.stop().then(() => {
-            html5QrcodeRef.current?.clear();
-          }).catch(() => {});
+          html5QrcodeRef.current
+            .stop()
+            .then(() => {
+              html5QrcodeRef.current?.clear();
+            })
+            .catch(() => {});
         }
       }
     };
@@ -141,59 +155,100 @@ export default function CameraScanner({
     lastBarcodeRef.current = cleanText;
     lastScanTimeRef.current = now;
 
-    try {
-      const searchRes = await api.searchItems(cleanText);
-      const itemsList = Array.isArray(searchRes) ? searchRes : searchRes.items || [];
-      const item = itemsList.find(
-        (it: any) =>
-          it.barcode === cleanText ||
-          (it.barcodes && Array.isArray(it.barcodes) && it.barcodes.includes(cleanText))
-      ) || itemsList[0];
+    const timeLabel = new Date().toLocaleTimeString("ar-SA", {
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    });
 
-      if (item) {
-        await api.recordScan({
-          taskId,
-          itemId: item.id,
-          barcodeScanned: cleanText,
-          qtyInUnit: 1,
-          locationLabel: activeShelf,
-          condition: "NORMAL",
-        });
+    let item: any = null;
+    let offlineMode = typeof navigator !== "undefined" && !navigator.onLine;
 
-        playSuccessBeep();
-
-        setLastScanned({
-          barcode: cleanText,
-          name: item.name,
-          status: "SUCCESS",
-          time: new Date().toLocaleTimeString("ar-SA", { hour: "2-digit", minute: "2-digit", second: "2-digit" }),
-        });
-
-        onScanDone();
-      } else {
-        playErrorBeep();
-
-        setLastScanned({
-          barcode: cleanText,
-          name: "غير معروف بالنظام",
-          status: "ERROR",
-          time: new Date().toLocaleTimeString("ar-SA", { hour: "2-digit", minute: "2-digit", second: "2-digit" }),
-        });
+    if (!offlineMode) {
+      try {
+        item = await api.getBarcodeItem(cleanText);
+      } catch (err: any) {
+        const msg = String(err?.message || "").toLowerCase();
+        if (msg.includes("not found") || msg.includes("404")) {
+          item = null;
+        } else {
+          // Network or server outage -> check offline cached catalog
+          offlineMode = true;
+          item = lookupCachedBarcode(cleanText);
+        }
       }
-    } catch (err: any) {
-      console.error("Continuous scan recording error:", err);
+    } else {
+      item = lookupCachedBarcode(cleanText);
+    }
+
+    if (!item) {
       playErrorBeep();
       setLastScanned({
         barcode: cleanText,
-        name: "خطأ بالاتصال",
-        status: "ERROR",
-        time: new Date().toLocaleTimeString("ar-SA", { hour: "2-digit", minute: "2-digit", second: "2-digit" }),
+        name: "مادة غير مسجّلة بالنظام",
+        status: "UNKNOWN",
+        time: timeLabel,
       });
+      return;
     }
+
+    const chosenUnit =
+      item.matchedUnit ||
+      item.units?.find((u: any) => u.isBase) ||
+      item.units?.[0] || { unitName: "قطعة", qtyPerUnit: 1 };
+
+    const unitName = chosenUnit.unitName || "قطعة";
+    const qtyPerUnit = Number(chosenUnit.qtyPerUnit) || 1;
+    const unitSummary = qtyPerUnit > 1 ? `+1 ${unitName} (${qtyPerUnit})` : `+1 ${unitName}`;
+
+    const scanPayload = {
+      taskId,
+      itemId: item.id,
+      itemName: item.name,
+      barcodeScanned: cleanText,
+      locationLabel: activeShelf,
+      unitName,
+      qtyInUnit: 1,
+      qtyPerUnit,
+      condition: "NORMAL" as const,
+      deviceTimestamp: new Date().toISOString(),
+    };
+
+    if (!offlineMode) {
+      try {
+        await api.recordScan(scanPayload);
+        playSuccessBeep();
+        setLastScanned({
+          barcode: cleanText,
+          name: item.name,
+          unitSummary,
+          status: "SUCCESS",
+          time: timeLabel,
+        });
+        onScanDone();
+        return;
+      } catch {
+        // Fall through to offline queue on transient failure
+      }
+    }
+
+    enqueueOfflineScan(scanPayload);
+    playSuccessBeep();
+    setLastScanned({
+      barcode: cleanText,
+      name: item.name,
+      unitSummary,
+      status: "OFFLINE_QUEUED",
+      time: timeLabel,
+    });
+    onScanDone();
   }
 
   return (
-    <div className="fixed inset-0 z-[70] bg-ink/95 backdrop-blur-md flex flex-col justify-between p-2 sm:p-4 text-right overflow-hidden" dir="rtl">
+    <div
+      className="fixed inset-0 z-[70] bg-ink/95 backdrop-blur-md flex flex-col justify-between p-2 sm:p-4 text-right overflow-hidden"
+      dir="rtl"
+    >
       <div className="bg-ink border-b border-white/10 p-3 rounded-t-sm flex items-center justify-between shrink-0">
         <div className="flex items-center gap-2.5">
           <Camera className="w-4 h-4 text-signal shrink-0" />
@@ -245,13 +300,17 @@ export default function CameraScanner({
             className={`absolute top-3 left-3 right-3 p-3 rounded-sm shadow-2xl border backdrop-blur-md transition-opacity duration-200 z-20 ${
               lastScanned.status === "SUCCESS"
                 ? "bg-good/95 text-white border-good"
+                : lastScanned.status === "OFFLINE_QUEUED"
+                ? "bg-signal/95 text-white border-signal"
                 : "bg-warn/95 text-white border-warn"
             }`}
           >
-            <div className="flex items-center justify-between text-xs font-semibold">
+            <div className="flex items-center justify-between gap-2 text-xs font-semibold">
               <div className="flex items-center gap-2 min-w-0">
                 {lastScanned.status === "SUCCESS" ? (
                   <CheckCircle2 className="w-4 h-4 shrink-0" />
+                ) : lastScanned.status === "OFFLINE_QUEUED" ? (
+                  <WifiOff className="w-4 h-4 shrink-0" />
                 ) : (
                   <AlertTriangle className="w-4 h-4 shrink-0" />
                 )}
@@ -264,11 +323,28 @@ export default function CameraScanner({
                 <span className="bg-black/25 px-2 py-0.5 rounded-sm text-[10px] font-mono block tabular-nums">
                   {lastScanned.time}
                 </span>
-                {lastScanned.status === "SUCCESS" && (
-                  <span className="text-[11px] font-bold text-white block mt-0.5">+1 قطعة</span>
+                {(lastScanned.status === "SUCCESS" || lastScanned.status === "OFFLINE_QUEUED") && (
+                  <span className="text-[11px] font-bold text-white block mt-0.5">
+                    {lastScanned.unitSummary}
+                    {lastScanned.status === "OFFLINE_QUEUED" ? " (محفوظ محلياً)" : ""}
+                  </span>
                 )}
               </div>
             </div>
+
+            {lastScanned.status === "UNKNOWN" && onUnknownBarcode && (
+              <div className="mt-2 pt-2 border-t border-white/25 flex items-center justify-between gap-2">
+                <span className="text-[11px] text-white/90">يمكنك تسجيل هذه المادة مع صورتها وسعرها الآن:</span>
+                <button
+                  type="button"
+                  onClick={() => onUnknownBarcode(lastScanned.barcode)}
+                  className="bg-ink hover:bg-white hover:text-ink text-paper px-3 py-1 rounded-sm text-xs font-bold inline-flex items-center gap-1 cursor-pointer shrink-0 transition-colors"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>إضافة مادة غير موجودة</span>
+                </button>
+              </div>
+            )}
           </div>
         )}
 
@@ -287,7 +363,7 @@ export default function CameraScanner({
 
       <div className="bg-ink border-t border-white/10 p-3 rounded-b-sm flex flex-wrap items-center justify-between gap-2 shrink-0">
         <div className="text-[11px] text-white/75">
-          <span className="font-semibold text-white">طريقة العمل:</span> مرّر باركود المواد متتالياً أمام الكاميرا لمسحها تلقائياً.
+          <span className="font-semibold text-white">طريقة العمل:</span> يدعم باركود القطعة وباركود التعبئة (كرتونة/صندوق) والحفظ التلقائي عند انقطاع الشبكة.
         </div>
 
         {cameras.length > 1 && (

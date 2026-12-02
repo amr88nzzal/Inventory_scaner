@@ -1,11 +1,21 @@
-import React, { useEffect, useState } from "react";
-import { Download, FileSpreadsheet, MapPin, Plus, ScanBarcode, X, ZoomIn } from "lucide-react";
+import React, { useCallback, useEffect, useState } from "react";
+import { CloudUpload, Download, FileSpreadsheet, MapPin, Plus, ScanBarcode, WifiOff, X, ZoomIn } from "lucide-react";
 import { api } from "../lib/api";
 import { StatusBadge } from "./DashboardHome";
 import { useAuth } from "../context/AuthContext";
 import CameraScanner from "../components/CameraScanner";
 import PhotoPreviewModal, { PhotoPreviewItem } from "../components/PhotoPreviewModal";
 import { playSuccessBeep, playErrorBeep } from "../lib/audio";
+import { compressImageFile } from "../lib/imageCompression";
+import {
+  cacheItemsForOffline,
+  enqueueOfflineScan,
+  getTaskOfflineQueue,
+  lookupCachedBarcode,
+  removeSyncedFromOfflineQueue,
+  searchCachedItems,
+  QueuedScanRecord,
+} from "../lib/offlineQueue";
 
 export default function Tasks() {
   const { user } = useAuth();
@@ -602,14 +612,20 @@ function AuditCounterModal({
   // Search & input state
   const [query, setQuery] = useState("");
   const [searchResults, setSearchResults] = useState<any[]>([]);
-  const [searching, setSearching] = useState(false);
+  const [, setSearching] = useState(false);
   const [selectedItem, setSelectedItem] = useState<any | null>(null);
   const [selectedUnitName, setSelectedUnitName] = useState<string>("قطعة");
   const [selectedQtyPerUnit, setSelectedQtyPerUnit] = useState<number>(1);
+  const [selectedBarcodeScanned, setSelectedBarcodeScanned] = useState<string>("");
+  const [matchedPackagingHint, setMatchedPackagingHint] = useState<string | null>(null);
   const [entryQty, setEntryQty] = useState<number>(1);
   const [condition, setCondition] = useState<"NORMAL" | "DAMAGED">("NORMAL");
   const [photoUrl, setPhotoUrl] = useState<string>("");
   const [notes, setNotes] = useState<string>("");
+
+  // Offline Queue State
+  const [offlineQueue, setOfflineQueue] = useState<QueuedScanRecord[]>(() => getTaskOfflineQueue(task.id));
+  const [syncingOffline, setSyncingOffline] = useState(false);
 
   // Comprehensive Edit Modal State
   const [editingScan, setEditingScan] = useState<any | null>(null);
@@ -653,53 +669,159 @@ function AuditCounterModal({
   const [showPendingForm, setShowPendingForm] = useState(false);
   const [pendingBarcode, setPendingBarcode] = useState("");
   const [pendingName, setPendingName] = useState("");
+  const [pendingPrice, setPendingPrice] = useState("");
   const [pendingSupplier, setPendingSupplier] = useState("");
   const [pendingCategory, setPendingCategory] = useState("");
   const [pendingAccountNo, setPendingAccountNo] = useState("");
   const [pendingUnitName, setPendingUnitName] = useState("قطعة");
   const [pendingQty, setPendingQty] = useState(1);
   const [pendingPhotoUrl, setPendingPhotoUrl] = useState("");
+  const [pendingPhotoBarcodeUrl, setPendingPhotoBarcodeUrl] = useState("");
 
   const inputRef = React.useRef<HTMLInputElement>(null);
 
-  async function loadRecent() {
-    try {
-      const scans = await api.getRecentScans(task.id);
-      setRecentScans(scans);
-    } catch (err) {
-      console.error(err);
+  function applySelectedItem(item: any, rawQuery?: string) {
+    setSelectedItem(item);
+    const trimmed = (rawQuery || "").trim();
+    const matchedUnit =
+      item?.matchedUnit ||
+      (trimmed ? item?.units?.find((u: any) => u.barcode && u.barcode === trimmed) : null) ||
+      null;
+    const baseUnit = item?.units?.find((u: any) => u.isBase) || item?.units?.[0];
+    const activeUnit = matchedUnit || baseUnit;
+    setSelectedUnitName(activeUnit?.unitName || "قطعة");
+    setSelectedQtyPerUnit(Number(activeUnit?.qtyPerUnit) || 1);
+    setSelectedBarcodeScanned(matchedUnit?.barcode || item?.barcode || trimmed);
+    if (matchedUnit) {
+      setMatchedPackagingHint(
+        `تم التعرف على باركود التعبئة: ${matchedUnit.unitName} (${matchedUnit.qtyPerUnit} من الوحدة الأساسية)`
+      );
+    } else {
+      setMatchedPackagingHint(null);
     }
   }
 
-  useEffect(() => {
-    loadRecent();
+  function openUnknownItemForm(barcodeOrQuery: string) {
+    const clean = barcodeOrQuery.trim();
+    const looksLikeBarcode = /^[A-Za-z0-9_-]{4,}$/.test(clean) && !/\s/.test(clean);
+    setPendingBarcode(clean);
+    setPendingName(looksLikeBarcode ? "" : clean);
+    setPendingPrice("");
+    setPendingSupplier("");
+    setPendingCategory("");
+    setPendingAccountNo("");
+    setPendingUnitName("قطعة");
+    setPendingQty(entryQty || 1);
+    setPendingPhotoUrl("");
+    setPendingPhotoBarcodeUrl("");
+    setShowPendingForm(true);
+  }
+
+  const refreshOfflineQueue = useCallback(() => {
+    setOfflineQueue(getTaskOfflineQueue(task.id));
   }, [task.id]);
 
-  // Search by query (barcode or name)
+  const loadRecent = useCallback(async () => {
+    try {
+      const scans = await api.getRecentScans(task.id);
+      setRecentScans(Array.isArray(scans) ? scans : []);
+    } catch (err) {
+      console.error(err);
+    }
+  }, [task.id]);
+
+  const syncQueuedScans = useCallback(async () => {
+    const queue = getTaskOfflineQueue(task.id);
+    if (queue.length === 0 || (typeof navigator !== "undefined" && !navigator.onLine)) return;
+    setSyncingOffline(true);
+    try {
+      const payload = queue.map((q) => ({
+        taskId: q.taskId,
+        itemId: q.itemId,
+        barcodeScanned: q.barcodeScanned,
+        locationLabel: q.locationLabel,
+        unitName: q.unitName,
+        qtyInUnit: q.qtyInUnit,
+        qtyPerUnit: q.qtyPerUnit,
+        condition: q.condition,
+        photoUrl: q.photoUrl,
+        notes: q.notes,
+        deviceTimestamp: q.deviceTimestamp,
+      }));
+      await api.syncScans(payload);
+      removeSyncedFromOfflineQueue(queue.map((q) => q.localId));
+      refreshOfflineQueue();
+      await loadRecent();
+      onScanDone();
+      setMessage({
+        type: "success",
+        text: `تمت مزامنة ${queue.length} قراءة محفوظة محلياً مع الخادم بنجاح.`,
+      });
+    } catch (err: any) {
+      setMessage({
+        type: "error",
+        text: "تعذر مزامنة القراءات المحفوظة حالياً: " + (err?.message || ""),
+      });
+    } finally {
+      setSyncingOffline(false);
+    }
+  }, [task.id, refreshOfflineQueue, loadRecent, onScanDone]);
+
   useEffect(() => {
-    if (!query.trim()) {
+    loadRecent();
+    refreshOfflineQueue();
+    // Preload item catalog (including packaging barcodes) for offline search & scanning
+    api.listItems().then((list) => cacheItemsForOffline(list)).catch(() => {});
+  }, [task.id, loadRecent, refreshOfflineQueue]);
+
+  useEffect(() => {
+    const handleOnline = () => {
+      syncQueuedScans();
+    };
+    window.addEventListener("online", handleOnline);
+    return () => window.removeEventListener("online", handleOnline);
+  }, [syncQueuedScans]);
+
+  // Search by query (barcode, packaging barcode, or name) with offline fallback
+  useEffect(() => {
+    const q = query.trim();
+    if (!q) {
       setSearchResults([]);
       setSelectedItem(null);
+      setMatchedPackagingHint(null);
+      setSelectedBarcodeScanned("");
       return;
     }
 
     const timer = setTimeout(async () => {
       setSearching(true);
       try {
-        const results = await api.searchItems(query.trim());
+        let results: any[] = [];
+        if (typeof navigator !== "undefined" && !navigator.onLine) {
+          results = searchCachedItems(q);
+        } else {
+          try {
+            const res = await api.searchItems(q);
+            results = Array.isArray(res) ? res : [];
+          } catch {
+            results = searchCachedItems(q);
+          }
+        }
         setSearchResults(results);
-        if (results.length === 1 && results[0].barcode === query.trim()) {
-          setSelectedItem(results[0]);
-          const baseUnit = results[0].units?.[0];
-          setSelectedUnitName(baseUnit?.unitName || "قطعة");
-          setSelectedQtyPerUnit(baseUnit?.qtyPerUnit || 1);
+        if (results.length === 1) {
+          const hit = results[0];
+          const exactPrimary = hit.barcode === q;
+          const exactPack = hit.matchedUnit?.barcode === q || hit.units?.some((u: any) => u.barcode === q);
+          if (exactPrimary || exactPack) {
+            applySelectedItem(hit, q);
+          }
         }
       } catch (err) {
         console.error(err);
       } finally {
         setSearching(false);
       }
-    }, 250);
+    }, 220);
 
     return () => clearTimeout(timer);
   }, [query]);
@@ -707,67 +829,123 @@ function AuditCounterModal({
   // Handle Enter key for fast scanning or name entry
   async function handleFormSubmit(e: React.FormEvent) {
     e.preventDefault();
-    if (!query.trim()) return;
+    const cleanQuery = query.trim();
+    if (!cleanQuery) return;
 
     setMessage(null);
     setSavingScan(true);
 
     try {
       let targetItem = selectedItem;
+      let resolvedUnitName = selectedUnitName;
+      let resolvedQtyPerUnit = selectedQtyPerUnit;
+      let resolvedBarcode = selectedBarcodeScanned;
 
       if (!targetItem) {
-        if (searchResults.length > 0) {
-          targetItem = searchResults[0];
+        const exactFromDropdown = searchResults.find(
+          (it: any) =>
+            it.barcode === cleanQuery ||
+            it.matchedUnit?.barcode === cleanQuery ||
+            it.units?.some((u: any) => u.barcode === cleanQuery)
+        );
+        if (exactFromDropdown) {
+          targetItem = exactFromDropdown;
+        } else if (typeof navigator !== "undefined" && !navigator.onLine) {
+          targetItem = lookupCachedBarcode(cleanQuery) || searchResults[0] || null;
         } else {
           try {
-            targetItem = await api.getBarcodeItem(query.trim());
-          } catch {
-            targetItem = null;
+            targetItem = await api.getBarcodeItem(cleanQuery);
+          } catch (err: any) {
+            const msg = String(err?.message || "").toLowerCase();
+            if (!msg.includes("not found") && !msg.includes("404")) {
+              targetItem = lookupCachedBarcode(cleanQuery);
+            } else {
+              targetItem = null;
+            }
           }
+        }
+
+        if (targetItem) {
+          const matchedUnit =
+            targetItem.matchedUnit ||
+            targetItem.units?.find((u: any) => u.barcode && u.barcode === cleanQuery) ||
+            null;
+          const baseUnit = targetItem.units?.find((u: any) => u.isBase) || targetItem.units?.[0];
+          const chosen = matchedUnit || baseUnit;
+          resolvedUnitName = chosen?.unitName || "قطعة";
+          resolvedQtyPerUnit = Number(chosen?.qtyPerUnit) || 1;
+          resolvedBarcode = matchedUnit?.barcode || targetItem.barcode || cleanQuery;
         }
       }
 
       if (!targetItem) {
         playErrorBeep();
-        setPendingBarcode(query.trim());
-        setPendingName(query.trim());
-        setPendingQty(entryQty || 1);
-        setShowPendingForm(true);
+        openUnknownItemForm(cleanQuery);
         setSavingScan(false);
         return;
       }
 
-      const unitName = selectedUnitName || targetItem.units?.[0]?.unitName || "قطعة";
-      const qtyPerUnit = selectedQtyPerUnit || targetItem.units?.[0]?.qtyPerUnit || 1;
+      const unitName = resolvedUnitName || targetItem.units?.[0]?.unitName || "قطعة";
+      const qtyPerUnit = Number(resolvedQtyPerUnit || targetItem.units?.[0]?.qtyPerUnit || 1);
+      const locationLabel = activeLocation || assignedTaskShelves[0] || "رف 1";
 
-      await api.recordScan({
+      const scanPayload = {
         taskId: task.id,
         itemId: targetItem.id,
-        barcodeScanned: targetItem.barcode,
-        locationLabel: activeLocation || assignedTaskShelves[0] || "رف 1",
+        itemName: targetItem.name,
+        barcodeScanned: resolvedBarcode || targetItem.barcode,
+        locationLabel,
         unitName,
         qtyInUnit: Number(entryQty || 1),
-        qtyPerUnit: Number(qtyPerUnit),
+        qtyPerUnit,
         condition,
         photoUrl: photoUrl.trim() || undefined,
+        notes: notes.trim() || undefined,
         deviceTimestamp: new Date().toISOString(),
-      });
+      };
+
+      const isOfflineNow = typeof navigator !== "undefined" && !navigator.onLine;
+      let savedOffline = false;
+
+      if (isOfflineNow) {
+        enqueueOfflineScan(scanPayload);
+        refreshOfflineQueue();
+        savedOffline = true;
+      } else {
+        try {
+          await api.recordScan(scanPayload);
+        } catch (err: any) {
+          // If network failure (not 4xx validation error), queue offline automatically
+          const msg = String(err?.message || "").toLowerCase();
+          const isClientError = msg.includes("400") || msg.includes("403") || msg.includes("404");
+          if (isClientError) throw err;
+          enqueueOfflineScan(scanPayload);
+          refreshOfflineQueue();
+          savedOffline = true;
+        }
+      }
 
       playSuccessBeep();
 
       setMessage({
         type: "success",
-        text: `✅ تم إضافة: ${targetItem.name} (${entryQty} ${unitName}) في [${activeLocation}]`,
+        text: savedOffline
+          ? `تم حفظ قراءة (${targetItem.name}) محلياً لعدم توفر اتصال — ستتم المزامنة تلقائياً`
+          : `تمت إضافة: ${targetItem.name} (${entryQty} ${unitName}${qtyPerUnit > 1 ? ` = ${Number(entryQty) * qtyPerUnit} أساسية` : ""}) في [${locationLabel}]`,
       });
 
       setQuery("");
       setSearchResults([]);
       setSelectedItem(null);
+      setSelectedBarcodeScanned("");
+      setMatchedPackagingHint(null);
       setEntryQty(1);
       setPhotoUrl("");
       setNotes("");
-      loadRecent();
-      onScanDone();
+      if (!savedOffline) {
+        loadRecent();
+        onScanDone();
+      }
 
       setTimeout(() => inputRef.current?.focus(), 100);
     } catch (err: any) {
@@ -777,49 +955,83 @@ function AuditCounterModal({
     }
   }
 
-  function handlePendingPhotoUpload(e: React.ChangeEvent<HTMLInputElement>) {
+  async function handlePendingPhotoUpload(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      setPendingPhotoUrl(reader.result as string);
-    };
-    reader.readAsDataURL(file);
+    try {
+      const compressed = await compressImageFile(file);
+      setPendingPhotoUrl(compressed);
+    } catch {
+      setMessage({ type: "error", text: "تعذر معالجة صورة المادة المختارة" });
+    } finally {
+      e.target.value = "";
+    }
   }
 
-  // Submit pending unknown item with all details
+  async function handlePendingBarcodePhotoUpload(e: React.ChangeEvent<HTMLInputElement>) {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const compressed = await compressImageFile(file);
+      setPendingPhotoBarcodeUrl(compressed);
+    } catch {
+      setMessage({ type: "error", text: "تعذر معالجة صورة الباركود المختارة" });
+    } finally {
+      e.target.value = "";
+    }
+  }
+
+  // Submit pending unknown item with name, price, product photo, barcode photo, and optional details
   async function handleSavePending(e: React.FormEvent) {
     e.preventDefault();
+    if (!pendingPhotoUrl) {
+      setMessage({ type: "error", text: "يرجى التقاط أو رفع صورة للمادة قبل الإرسال." });
+      return;
+    }
+    if (!pendingPhotoBarcodeUrl) {
+      setMessage({ type: "error", text: "يرجى التقاط أو رفع صورة واضحة للباركود قبل الإرسال." });
+      return;
+    }
+    const parsedPrice = pendingPrice.trim() === "" ? NaN : Number(pendingPrice);
+    if (!Number.isFinite(parsedPrice) || parsedPrice < 0) {
+      setMessage({ type: "error", text: "يرجى إدخال سعر صالح للمادة." });
+      return;
+    }
+
     setSavingScan(true);
     try {
       await api.reportPendingItem({
         taskId: task.id,
         barcode: pendingBarcode.trim(),
         name: pendingName.trim(),
+        price: parsedPrice,
         supplier: pendingSupplier.trim() || undefined,
         category: pendingCategory.trim() || undefined,
         accountNo: pendingAccountNo.trim() || undefined,
         unitName: pendingUnitName.trim() || "قطعة",
         quantity: pendingQty || 1,
         location: activeLocation,
-        photoProductUrl: pendingPhotoUrl || undefined,
+        photoProductUrl: pendingPhotoUrl,
+        photoBarcodeUrl: pendingPhotoBarcodeUrl,
       });
 
       setMessage({
         type: "success",
-        text: `📤 تم إرسال الصنف غير المعرّف (${pendingName}) بكافة بياناته وصورته للإدارة للمراجعة والاعتماد!`,
+        text: `تم إرسال المادة (${pendingName}) بالسعر وصورتي المنتج والباركود للمراجعة والاعتماد.`,
       });
 
       setShowPendingForm(false);
       setQuery("");
       setPendingBarcode("");
       setPendingName("");
+      setPendingPrice("");
       setPendingSupplier("");
       setPendingCategory("");
       setPendingAccountNo("");
       setPendingUnitName("قطعة");
       setPendingQty(1);
       setPendingPhotoUrl("");
+      setPendingPhotoBarcodeUrl("");
       loadRecent();
       onScanDone();
       setTimeout(() => inputRef.current?.focus(), 100);
@@ -938,26 +1150,32 @@ function AuditCounterModal({
     }
   }
 
-  // Main Photo Upload Handler
-  function handlePhotoUpload(e: React.ChangeEvent<HTMLInputElement>) {
+  // Main Photo Upload Handler (compressed before upload)
+  async function handlePhotoUpload(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      setPhotoUrl(reader.result as string);
-    };
-    reader.readAsDataURL(file);
+    try {
+      const compressed = await compressImageFile(file);
+      setPhotoUrl(compressed);
+    } catch {
+      setMessage({ type: "error", text: "تعذر ضغط الصورة المرفقة" });
+    } finally {
+      e.target.value = "";
+    }
   }
 
-  // Edit Modal Photo Upload Handler
-  function handleEditPhotoUpload(e: React.ChangeEvent<HTMLInputElement>) {
+  // Edit Modal Photo Upload Handler (compressed before upload)
+  async function handleEditPhotoUpload(e: React.ChangeEvent<HTMLInputElement>) {
     const file = e.target.files?.[0];
     if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      setEditPhotoUrl(reader.result as string);
-    };
-    reader.readAsDataURL(file);
+    try {
+      const compressed = await compressImageFile(file);
+      setEditPhotoUrl(compressed);
+    } catch {
+      setMessage({ type: "error", text: "تعذر ضغط الصورة المرفقة" });
+    } finally {
+      e.target.value = "";
+    }
   }
 
   // State for collapsible warehouse/shelf bar on mobile
@@ -1027,6 +1245,24 @@ function AuditCounterModal({
 
       {/* Main Body */}
       <div className="flex-1 overflow-y-auto p-3 md:p-6 space-y-4 max-w-7xl mx-auto w-full">
+        {offlineQueue.length > 0 && (
+          <div className="bg-signal/10 border border-signal/30 rounded-sm px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2 font-semibold text-ink">
+              <WifiOff className="w-4 h-4 text-signal shrink-0" />
+              <span>توجد {offlineQueue.length} قراءة محفوظة محلياً على هذا الجهاز بانتظار المزامنة مع الخادم.</span>
+            </div>
+            <button
+              type="button"
+              onClick={syncQueuedScans}
+              disabled={syncingOffline}
+              className="bg-signal hover:bg-ink text-paper px-3 py-1.5 rounded-sm text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+            >
+              <CloudUpload className="w-3.5 h-3.5" />
+              <span>{syncingOffline ? "جارٍ المزامنة..." : "مزامنة القراءات الآن"}</span>
+            </button>
+          </div>
+        )}
+
         {message && (
           <div
             className={`p-2.5 rounded-sm text-xs font-bold flex items-center justify-between shadow-xs ${
@@ -1050,7 +1286,7 @@ function AuditCounterModal({
                   ref={inputRef}
                   type="text"
                   autoFocus
-                  placeholder="امسح الباركود أو اكتب اسم المادة..."
+                  placeholder="امسح الباركود أو باركود التعبئة أو اكتب اسم المادة..."
                   className="w-full border-2 border-graphite/30 rounded-sm px-2.5 py-1.5 md:px-3 md:py-2 text-xs md:text-base font-mono font-bold focus:border-signal focus:outline-none bg-paper/30"
                   value={query}
                   onChange={(e) => setQuery(e.target.value)}
@@ -1063,18 +1299,20 @@ function AuditCounterModal({
                       <div
                         key={item.id}
                         onClick={() => {
-                          setSelectedItem(item);
                           setQuery(item.name);
-                          const baseUnit = item.units?.[0];
-                          setSelectedUnitName(baseUnit?.unitName || "قطعة");
-                          setSelectedQtyPerUnit(baseUnit?.qtyPerUnit || 1);
+                          applySelectedItem(item, query.trim());
                         }}
                         className="p-2.5 hover:bg-signal/5 cursor-pointer flex items-center justify-between text-xs"
                       >
                         <div>
                           <div className="font-bold text-ink text-xs md:text-sm">{item.name}</div>
-                          <div className="text-graphite/60 font-mono text-[11px] mt-0.5">
-                            الباركود: {item.barcode}
+                          <div className="text-graphite/60 font-mono text-[11px] mt-0.5 flex flex-wrap gap-2">
+                            <span>الباركود: {item.barcode}</span>
+                            {item.matchedUnit && (
+                              <span className="text-signal font-bold">
+                                · وحدة تعبئة: {item.matchedUnit.unitName} ({item.matchedUnit.qtyPerUnit})
+                              </span>
+                            )}
                           </div>
                         </div>
                         <span className="bg-signal text-paper px-2 py-0.5 rounded text-[10px] font-bold">
@@ -1114,13 +1352,21 @@ function AuditCounterModal({
                 taskId={task.id}
                 activeShelf={activeLocation || assignedTaskShelves[0] || "رف 1"}
                 assignedWarehouseName={assignedWarehouseName}
-                onScanDone={loadRecent}
+                onScanDone={() => {
+                  loadRecent();
+                  refreshOfflineQueue();
+                  onScanDone();
+                }}
+                onUnknownBarcode={(barcode) => {
+                  setShowCameraScanner(false);
+                  openUnknownItemForm(barcode);
+                }}
                 onClose={() => setShowCameraScanner(false)}
               />
             )}
 
-            {/* Secondary Compact Row: Quantity, Unit, Condition, Photo */}
-            <div className="grid grid-cols-3 md:grid-cols-4 gap-2 text-xs items-center">
+            {/* Secondary Compact Row: Quantity, Unit, Condition, Notes, Photo */}
+            <div className="grid grid-cols-3 md:grid-cols-6 gap-2 text-xs items-end">
               <div>
                 <label className="block text-[10px] font-bold text-graphite/70 mb-0.5">الكمية</label>
                 <input
@@ -1142,7 +1388,7 @@ function AuditCounterModal({
                   onChange={(e) => {
                     setSelectedUnitName(e.target.value);
                     const u = selectedItem?.units?.find((x: any) => x.unitName === e.target.value);
-                    if (u) setSelectedQtyPerUnit(u.qtyPerUnit);
+                    if (u) setSelectedQtyPerUnit(Number(u.qtyPerUnit) || 1);
                   }}
                 >
                   {selectedItem?.units?.map((u: any) => (
@@ -1151,7 +1397,7 @@ function AuditCounterModal({
                     </option>
                   ))}
                   {(!selectedItem || !selectedItem.units?.length) && (
-                    <option value="قطعة">قطعة</option>
+                    <option value="قطعة">قطعة (1)</option>
                   )}
                 </select>
               </div>
@@ -1168,9 +1414,20 @@ function AuditCounterModal({
                 </select>
               </div>
 
-              <div className="col-span-3 md:col-span-1 flex items-end gap-1.5">
-                <label className="flex-1 bg-graphite/10 hover:bg-graphite/20 text-ink px-2.5 py-1 rounded cursor-pointer font-bold text-[11px] flex items-center justify-center gap-1 border border-graphite/20">
-                  📷 <span>{photoUrl ? "تغيير الصورة ✓" : "إرفاق صورة"}</span>
+              <div className="col-span-2">
+                <label className="block text-[10px] font-bold text-graphite/70 mb-0.5">ملاحظات (اختياري)</label>
+                <input
+                  type="text"
+                  value={notes}
+                  onChange={(e) => setNotes(e.target.value)}
+                  placeholder="ملاحظة على الصنف أو العبوة..."
+                  className="w-full border border-graphite/30 rounded-sm px-2 py-1 text-xs bg-white focus:border-signal focus:outline-none"
+                />
+              </div>
+
+              <div className="col-span-1 flex items-end gap-1.5">
+                <label className="flex-1 bg-graphite/10 hover:bg-graphite/20 text-ink px-2 py-1 rounded cursor-pointer font-bold text-[11px] flex items-center justify-center gap-1 border border-graphite/20">
+                  📷 <span className="truncate">{photoUrl ? "تغيير ✓" : "صورة"}</span>
                   <input type="file" accept="image/*" capture="environment" className="hidden" onChange={handlePhotoUpload} />
                 </label>
                 {photoUrl && (
@@ -1198,21 +1455,41 @@ function AuditCounterModal({
             </div>
 
             {selectedItem && (
-              <div className="flex items-center justify-between bg-good/10 text-good px-2.5 py-1 rounded border border-good/20 text-xs font-bold">
-                <span>تم اختيار: {selectedItem.name} ({selectedItem.barcode})</span>
-                <button type="button" onClick={() => setSelectedItem(null)} className="text-graphite/60 hover:text-ink font-normal">تغيير</button>
+              <div className="flex flex-wrap items-center justify-between gap-2 bg-good/10 text-good px-2.5 py-1.5 rounded border border-good/20 text-xs font-bold">
+                <div className="flex flex-wrap items-center gap-2">
+                  <span>تم اختيار: {selectedItem.name} ({selectedItem.barcode})</span>
+                  {selectedQtyPerUnit > 1 && (
+                    <span className="bg-white/80 text-ink px-2 py-0.5 rounded-xs font-mono text-[11px]">
+                      = {(Number(entryQty || 1) * Number(selectedQtyPerUnit || 1)).toLocaleString("en-US")} بالوحدة الأساسية
+                    </span>
+                  )}
+                  {matchedPackagingHint && (
+                    <span className="text-signal font-semibold text-[11px]">{matchedPackagingHint}</span>
+                  )}
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setSelectedItem(null);
+                    setMatchedPackagingHint(null);
+                    setSelectedBarcodeScanned("");
+                  }}
+                  className="text-graphite/60 hover:text-ink font-normal"
+                >
+                  تغيير
+                </button>
               </div>
             )}
           </form>
         </div>
 
-        {/* Modal for reporting unknown pending item with full fields */}
+        {/* Modal for reporting unknown barcode item with product photo + barcode photo + name + price */}
         {showPendingForm && (
           <div className="fixed inset-0 bg-ink/70 backdrop-blur-xs z-[90] flex items-center justify-center p-3">
-            <div className="bg-white rounded-md border border-warn/40 shadow-2xl max-w-lg w-full p-4 space-y-3 max-h-[92vh] overflow-y-auto animate-fade-in text-right" dir="rtl">
+            <div className="bg-white rounded-md border border-warn/40 shadow-2xl max-w-xl w-full p-4 sm:p-5 space-y-3 max-h-[92vh] overflow-y-auto animate-fade-in text-right" dir="rtl">
               <div className="flex items-center justify-between border-b border-graphite/15 pb-2">
                 <h3 className="font-bold text-warn text-xs md:text-sm flex items-center gap-1.5">
-                  <span>⚠️ إبلاغ عن مادة غير مسجّلة بالنظام</span>
+                  <span>إضافة مادة غير مسجّلة بالنظام</span>
                 </h3>
                 <button
                   type="button"
@@ -1224,12 +1501,12 @@ function AuditCounterModal({
               </div>
 
               <p className="text-xs text-graphite/70 leading-relaxed font-medium">
-                الباركود <span className="font-mono font-bold text-ink">{pendingBarcode}</span> غير موجود بالمعدة. يرجى إدخال كافة بيانات المادة وصورتها لرفعها للمراجعة والاعتماد من الإدارة:
+                الباركود <span className="font-mono font-bold text-ink">{pendingBarcode}</span> غير موجود بالنظام. أدخل اسم المادة وسعرها والتقط صورة للمادة وصورة للباركود لإرسالها للمراجعة والاعتماد:
               </p>
 
               <form onSubmit={handleSavePending} className="space-y-3 text-xs">
-                {/* Barcode & Name */}
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                {/* Barcode, Name & Price */}
+                <div className="grid grid-cols-1 md:grid-cols-3 gap-2">
                   <div>
                     <label className="block font-bold text-graphite/70 mb-0.5">رقم الباركود *</label>
                     <input
@@ -1245,48 +1522,40 @@ function AuditCounterModal({
                     <input
                       type="text"
                       required
+                      autoFocus
                       placeholder="اسم المادة بالكامل..."
                       className="w-full border border-graphite/30 rounded px-2.5 py-1.5 bg-white text-xs font-bold text-ink"
                       value={pendingName}
                       onChange={(e) => setPendingName(e.target.value)}
                     />
                   </div>
-                </div>
-
-                {/* Supplier & Category */}
-                <div className="grid grid-cols-2 gap-2">
                   <div>
-                    <label className="block font-bold text-graphite/70 mb-0.5">المورد</label>
+                    <label className="block font-bold text-graphite/70 mb-0.5">السعر *</label>
                     <input
-                      type="text"
-                      placeholder="اسم المورد إن وجد..."
-                      className="w-full border border-graphite/30 rounded px-2.5 py-1.5 bg-white text-xs"
-                      value={pendingSupplier}
-                      onChange={(e) => setPendingSupplier(e.target.value)}
-                    />
-                  </div>
-                  <div>
-                    <label className="block font-bold text-graphite/70 mb-0.5">المجموعة / الفئة</label>
-                    <input
-                      type="text"
-                      placeholder="فئة المادة..."
-                      className="w-full border border-graphite/30 rounded px-2.5 py-1.5 bg-white text-xs"
-                      value={pendingCategory}
-                      onChange={(e) => setPendingCategory(e.target.value)}
+                      type="number"
+                      step="0.01"
+                      min="0"
+                      required
+                      placeholder="0.00"
+                      className="w-full border border-graphite/30 rounded px-2.5 py-1.5 bg-white font-mono text-xs font-bold text-signal"
+                      value={pendingPrice}
+                      onChange={(e) => setPendingPrice(e.target.value)}
                     />
                   </div>
                 </div>
 
-                {/* Account No / SKU & Unit Name & Quantity */}
-                <div className="grid grid-cols-3 gap-2">
+                {/* Quantity & Unit & Supplier/Category */}
+                <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
                   <div>
-                    <label className="block font-bold text-graphite/70 mb-0.5">رقم المحاسبي / SKU</label>
+                    <label className="block font-bold text-graphite/70 mb-0.5">الكمية المجرودة *</label>
                     <input
-                      type="text"
-                      placeholder="كود الحسابات..."
-                      className="w-full border border-graphite/30 rounded px-2.5 py-1.5 bg-white font-mono text-xs"
-                      value={pendingAccountNo}
-                      onChange={(e) => setPendingAccountNo(e.target.value)}
+                      type="number"
+                      step="any"
+                      min="0.01"
+                      required
+                      className="w-full border border-graphite/30 rounded px-2.5 py-1.5 font-mono font-bold text-signal text-center bg-white text-xs"
+                      value={pendingQty}
+                      onChange={(e) => setPendingQty(Number(e.target.value) || 1)}
                     />
                   </div>
                   <div>
@@ -1307,74 +1576,136 @@ function AuditCounterModal({
                     </select>
                   </div>
                   <div>
-                    <label className="block font-bold text-graphite/70 mb-0.5">الكمية المجرودة</label>
+                    <label className="block font-bold text-graphite/70 mb-0.5">المورد</label>
                     <input
-                      type="number"
-                      step="any"
-                      min="0.01"
-                      required
-                      className="w-full border border-graphite/30 rounded px-2.5 py-1.5 font-mono font-bold text-signal text-center bg-white text-xs"
-                      value={pendingQty}
-                      onChange={(e) => setPendingQty(Number(e.target.value) || 1)}
+                      type="text"
+                      placeholder="اختياري..."
+                      className="w-full border border-graphite/30 rounded px-2.5 py-1.5 bg-white text-xs"
+                      value={pendingSupplier}
+                      onChange={(e) => setPendingSupplier(e.target.value)}
+                    />
+                  </div>
+                  <div>
+                    <label className="block font-bold text-graphite/70 mb-0.5">المجموعة / الفئة</label>
+                    <input
+                      type="text"
+                      placeholder="اختياري..."
+                      className="w-full border border-graphite/30 rounded px-2.5 py-1.5 bg-white text-xs"
+                      value={pendingCategory}
+                      onChange={(e) => setPendingCategory(e.target.value)}
                     />
                   </div>
                 </div>
 
-                {/* Photo Capture / Upload (Important for Admin) */}
-                <div className="border border-dashed border-graphite/30 p-2.5 rounded bg-graphite/5 space-y-1.5">
-                  <div className="flex items-center justify-between">
-                    <label className="font-bold text-graphite/80 text-xs flex items-center gap-1">
-                      <span>📸 صورة المادة (مهمة للادمن)</span>
-                    </label>
-                    <label className="bg-ink hover:bg-signal text-paper px-3 py-1 rounded text-xs font-bold cursor-pointer transition-colors shadow-xs">
-                      <span>{pendingPhotoUrl ? "تغيير الصورة 📷" : "التقاط / رفع صورة 📷"}</span>
-                      <input
-                        type="file"
-                        accept="image/*"
-                        capture="environment"
-                        className="hidden"
-                        onChange={handlePendingPhotoUpload}
-                      />
-                    </label>
+                {/* Dual Photo Capture: Product Photo + Barcode Photo */}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                  {/* Product Photo */}
+                  <div className="border border-dashed border-graphite/30 p-2.5 rounded bg-graphite/5 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="font-bold text-ink text-xs">1. صورة المادة *</label>
+                      <label className="bg-ink hover:bg-signal text-paper px-2.5 py-1 rounded text-[11px] font-bold cursor-pointer transition-colors">
+                        <span>{pendingPhotoUrl ? "تغيير 📷" : "التقاط / رفع 📷"}</span>
+                        <input
+                          type="file"
+                          accept="image/*"
+                          capture="environment"
+                          className="hidden"
+                          onChange={handlePendingPhotoUpload}
+                        />
+                      </label>
+                    </div>
+                    {pendingPhotoUrl ? (
+                      <div className="relative w-full h-28 rounded border border-graphite/20 overflow-hidden shadow-xs group">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPhotoPreview({
+                              items: [
+                                {
+                                  url: pendingPhotoUrl,
+                                  title: pendingName || "صورة المادة",
+                                  barcode: pendingBarcode,
+                                },
+                              ],
+                              initialIndex: 0,
+                            })
+                          }
+                          className="w-full h-full cursor-pointer block"
+                          title="تكبير صورة المادة"
+                        >
+                          <img src={pendingPhotoUrl} alt="صورة المادة" className="w-full h-full object-cover" />
+                          <span className="absolute inset-0 bg-ink/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center text-white">
+                            <ZoomIn className="w-5 h-5" />
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setPendingPhotoUrl("")}
+                          className="absolute top-1 left-1 bg-warn text-paper rounded-full w-5 h-5 flex items-center justify-center font-bold text-[10px] cursor-pointer"
+                        >
+                          ✕
+                        </button>
+                      </div>
+                    ) : (
+                      <p className="text-[11px] text-graphite/55 py-3 text-center">
+                        التقط صورة واضحة للمنتج
+                      </p>
+                    )}
                   </div>
 
-                  {pendingPhotoUrl ? (
-                    <div className="relative w-28 h-28 rounded border border-graphite/20 overflow-hidden shadow-xs group">
-                      <button
-                        type="button"
-                        onClick={() =>
-                          setPhotoPreview({
-                            items: [
-                              {
-                                url: pendingPhotoUrl,
-                                title: pendingName || "صورة الصنف المرفوعة",
-                                barcode: pendingBarcode,
-                              },
-                            ],
-                            initialIndex: 0,
-                          })
-                        }
-                        className="w-full h-full cursor-pointer block"
-                        title="تكبير الصورة"
-                      >
-                        <img src={pendingPhotoUrl} alt="معاينة الصورة" referrerPolicy="no-referrer" className="w-full h-full object-cover" />
-                        <span className="absolute inset-0 bg-ink/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center text-white">
-                          <ZoomIn className="w-5 h-5" />
-                        </span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setPendingPhotoUrl("")}
-                        className="absolute top-1 left-1 bg-warn text-paper rounded-full w-5 h-5 flex items-center justify-center font-bold text-[10px] cursor-pointer"
-                      >
-                        ✕
-                      </button>
+                  {/* Barcode Photo */}
+                  <div className="border border-dashed border-graphite/30 p-2.5 rounded bg-graphite/5 space-y-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <label className="font-bold text-ink text-xs">2. صورة الباركود *</label>
+                      <label className="bg-ink hover:bg-signal text-paper px-2.5 py-1 rounded text-[11px] font-bold cursor-pointer transition-colors">
+                        <span>{pendingPhotoBarcodeUrl ? "تغيير 📷" : "التقاط / رفع 📷"}</span>
+                        <input
+                          type="file"
+                          accept="image/*"
+                          capture="environment"
+                          className="hidden"
+                          onChange={handlePendingBarcodePhotoUpload}
+                        />
+                      </label>
                     </div>
-                  ) : (
-                    <p className="text-[11px] text-graphite/50 italic">
-                      يرجى التقاط صورة واضحة لمنتج المادة والباركود لمساعدة الإدمن في التوجيه والاعتماد.
-                    </p>
-                  )}
+                    {pendingPhotoBarcodeUrl ? (
+                      <div className="relative w-full h-28 rounded border border-graphite/20 overflow-hidden shadow-xs group">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setPhotoPreview({
+                              items: [
+                                {
+                                  url: pendingPhotoBarcodeUrl,
+                                  title: pendingName ? `باركود: ${pendingName}` : "صورة الباركود",
+                                  barcode: pendingBarcode,
+                                },
+                              ],
+                              initialIndex: 0,
+                            })
+                          }
+                          className="w-full h-full cursor-pointer block"
+                          title="تكبير صورة الباركود"
+                        >
+                          <img src={pendingPhotoBarcodeUrl} alt="صورة الباركود" className="w-full h-full object-cover" />
+                          <span className="absolute inset-0 bg-ink/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center text-white">
+                            <ZoomIn className="w-5 h-5" />
+                          </span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setPendingPhotoBarcodeUrl("")}
+                          className="absolute top-1 left-1 bg-warn text-paper rounded-full w-5 h-5 flex items-center justify-center font-bold text-[10px] cursor-pointer"
+                        >
+                          ✕
+                        </button>
+                      </div>
+                    ) : (
+                      <p className="text-[11px] text-graphite/55 py-3 text-center">
+                        التقط صورة واضحة لملصق الباركود
+                      </p>
+                    )}
+                  </div>
                 </div>
 
                 {/* Submit Actions */}
@@ -1382,7 +1713,7 @@ function AuditCounterModal({
                   <button
                     type="button"
                     onClick={() => setShowPendingForm(false)}
-                    className="px-3 py-1.5 rounded border border-graphite/30 font-bold text-graphite/70 hover:bg-graphite/10"
+                    className="px-3 py-1.5 rounded border border-graphite/30 font-bold text-graphite/70 hover:bg-graphite/10 cursor-pointer"
                   >
                     إلغاء ✕
                   </button>
@@ -1391,8 +1722,7 @@ function AuditCounterModal({
                     disabled={savingScan}
                     className="bg-warn text-paper px-5 py-1.5 rounded font-bold hover:bg-ink transition-colors cursor-pointer shadow-md flex items-center gap-1"
                   >
-                    <span>📤</span>
-                    <span>{savingScan ? "جارٍ الإرسال..." : "إرسال للمراجعة والاعتماد"}</span>
+                    <span>{savingScan ? "جارٍ الإرسال..." : "إرسال المادة للمراجعة والاعتماد"}</span>
                   </button>
                 </div>
               </form>

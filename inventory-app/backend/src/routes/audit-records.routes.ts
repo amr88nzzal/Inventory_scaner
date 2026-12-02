@@ -9,7 +9,7 @@ router.use(requireAuth);
 
 const recordSchema = z.object({
   taskId: z.string(),
-  itemId: z.string().nullable(), // null when barcode is not yet registered (see /pending-items)
+  itemId: z.string().nullable().optional(), // null when barcode is not yet registered (see /pending-items)
   barcodeScanned: z.string(),
   locationLabel: z.string(),
   unitName: z.string(),
@@ -17,6 +17,7 @@ const recordSchema = z.object({
   qtyPerUnit: z.number().positive(), // resolved client-side from the item's unit definition
   condition: z.enum(["NORMAL", "DAMAGED"]).default("NORMAL"),
   photoUrl: z.string().optional(),
+  notes: z.string().optional(),
   deviceTimestamp: z.string().datetime(),
 });
 
@@ -35,6 +36,15 @@ router.post("/sync", async (req, res) => {
   const parsed = bulkSyncSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
 
+  const taskIds = Array.from(new Set(parsed.data.records.map((r) => r.taskId)));
+  const validTasks = await prisma.auditTask.findMany({
+    where: { id: { in: taskIds }, companyId: req.auth!.companyId },
+    select: { id: true },
+  });
+  if (validTasks.length !== taskIds.length) {
+    return res.status(403).json({ error: "بعض مهام الجرد غير مصرح بها" });
+  }
+
   const syncBatchId = uuidv4();
   const employeeId = req.auth!.userId;
 
@@ -52,6 +62,7 @@ router.post("/sync", async (req, res) => {
           qtyInBaseUnits: r.qtyInUnit * r.qtyPerUnit,
           condition: r.condition,
           photoUrl: r.photoUrl,
+          notes: r.notes?.trim() ? r.notes.trim() : undefined,
           deviceTimestamp: new Date(r.deviceTimestamp),
           syncBatchId,
         },
@@ -69,6 +80,12 @@ router.post("/", async (req, res) => {
   if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
   const r = parsed.data;
 
+  const task = await prisma.auditTask.findFirst({
+    where: { id: r.taskId, companyId: req.auth!.companyId },
+    select: { id: true },
+  });
+  if (!task) return res.status(404).json({ error: "مهمة الجرد غير موجودة" });
+
   const record = await prisma.auditRecord.create({
     data: {
       taskId: r.taskId,
@@ -81,9 +98,10 @@ router.post("/", async (req, res) => {
       qtyInBaseUnits: r.qtyInUnit * r.qtyPerUnit,
       condition: r.condition,
       photoUrl: r.photoUrl,
+      notes: r.notes?.trim() ? r.notes.trim() : undefined,
       deviceTimestamp: new Date(r.deviceTimestamp),
     },
-    include: { item: true },
+    include: { item: true, employee: { select: { id: true, name: true } } },
   });
   res.status(201).json(record);
 });
@@ -93,18 +111,27 @@ router.patch("/:id", async (req, res) => {
   const updateSchema = z.object({
     qtyInUnit: z.number().optional(),
     unitName: z.string().optional(),
+    qtyPerUnit: z.number().positive().optional(),
     locationLabel: z.string().optional(),
     condition: z.enum(["NORMAL", "DAMAGED"]).optional(),
     photoUrl: z.string().optional(),
+    notes: z.string().nullable().optional(),
   });
   const parsed = updateSchema.safeParse(req.body);
   if (!parsed.success) return res.status(400).json({ error: parsed.error.flatten() });
 
-  const record = await prisma.auditRecord.findUnique({ where: { id: req.params.id } });
-  if (!record) return res.status(404).json({ error: "Record not found" });
+  const record = await prisma.auditRecord.findUnique({
+    where: { id: req.params.id },
+    include: { task: { select: { companyId: true } } },
+  });
+  if (!record || record.task.companyId !== req.auth!.companyId) {
+    return res.status(404).json({ error: "Record not found" });
+  }
 
   const qtyInUnit = parsed.data.qtyInUnit ?? record.qtyInUnit;
-  const qtyPerUnit = record.qtyInBaseUnits && record.qtyInUnit ? (record.qtyInBaseUnits / record.qtyInUnit) : 1;
+  const qtyPerUnit =
+    parsed.data.qtyPerUnit ??
+    (record.qtyInBaseUnits && record.qtyInUnit ? record.qtyInBaseUnits / record.qtyInUnit : 1);
 
   const updated = await prisma.auditRecord.update({
     where: { id: req.params.id },
@@ -115,8 +142,9 @@ router.patch("/:id", async (req, res) => {
       locationLabel: parsed.data.locationLabel ?? record.locationLabel,
       condition: parsed.data.condition ?? record.condition,
       photoUrl: parsed.data.photoUrl ?? record.photoUrl,
+      notes: parsed.data.notes !== undefined ? (parsed.data.notes?.trim() || null) : record.notes,
     },
-    include: { item: true },
+    include: { item: true, employee: { select: { id: true, name: true } } },
   });
   res.json(updated);
 });

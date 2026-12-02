@@ -33,6 +33,7 @@ function buildTaskAuditReportData(task: any, records: any[]) {
       scanCount: number;
       locations: Set<string>;
       employees: Set<string>;
+      notes: Set<string>;
       lastScanAt: Date | null;
       photos: Array<{
         recordId: string;
@@ -59,6 +60,7 @@ function buildTaskAuditReportData(task: any, records: any[]) {
         scanCount: 0,
         locations: new Set<string>(),
         employees: new Set<string>(),
+        notes: new Set<string>(),
         lastScanAt: null,
         photos: [],
       };
@@ -72,6 +74,7 @@ function buildTaskAuditReportData(task: any, records: any[]) {
     g.scanCount += 1;
     if (r.locationLabel) g.locations.add(r.locationLabel);
     if (r.employee?.name) g.employees.add(r.employee.name);
+    if (r.notes && String(r.notes).trim()) g.notes.add(String(r.notes).trim());
     const ts = r.deviceTimestamp ? new Date(r.deviceTimestamp) : null;
     if (ts && (!g.lastScanAt || ts > g.lastScanAt)) {
       g.lastScanAt = ts;
@@ -90,6 +93,7 @@ function buildTaskAuditReportData(task: any, records: any[]) {
 
   const summary = Array.from(groups.values()).map((g) => {
     const item = g.item;
+    const price = item?.price ? Number(item.price) : null;
     const variance = item
       ? computeVariance(
           Number(item.systemQty) || 0,
@@ -112,8 +116,11 @@ function buildTaskAuditReportData(task: any, records: any[]) {
       name: item?.name ?? "(صنف غير مسجل)",
       supplier: item?.supplier ?? null,
       category: item?.category ?? null,
+      price,
+      varianceValue: price !== null ? variance.varianceQty * price : null,
       locations: Array.from(g.locations),
       employees: Array.from(g.employees),
+      notes: Array.from(g.notes),
       systemQty: variance.systemQty,
       countedQty: variance.countedQty,
       varianceQty: variance.varianceQty,
@@ -128,6 +135,7 @@ function buildTaskAuditReportData(task: any, records: any[]) {
 
   const totalSystemQty = summary.reduce((sum, s) => sum + s.systemQty, 0);
   const totalCountedQty = summary.reduce((sum, s) => sum + s.countedQty, 0);
+  const totalVarianceValue = summary.reduce((sum, s) => sum + (s.varianceValue ?? 0), 0);
   const flaggedCount = summary.filter((s) => s.flaggedForRecount).length;
   const damagedRecordsCount = records.filter((r) => r.condition === "DAMAGED").length;
   const photosCount = records.filter((r) => Boolean(r.photoUrl)).length;
@@ -144,6 +152,7 @@ function buildTaskAuditReportData(task: any, records: any[]) {
     qtyInBaseUnits: r.qtyInBaseUnits,
     condition: r.condition,
     photoUrl: r.photoUrl ?? null,
+    notes: r.notes ?? null,
     deviceTimestamp: r.deviceTimestamp,
   }));
 
@@ -156,12 +165,81 @@ function buildTaskAuditReportData(task: any, records: any[]) {
       totalSystemQty,
       totalCountedQty,
       totalVarianceQty: totalCountedQty - totalSystemQty,
+      totalVarianceValue,
       matchedCount: summary.length - flaggedCount,
       flaggedCount,
       damagedRecordsCount,
       photosCount,
     },
   };
+}
+
+function buildTaskScopeWhere(task: {
+  companyId: string;
+  warehouseId: string;
+  scopeType: string;
+  scopeValue: string | null;
+}) {
+  const where: any = {
+    companyId: task.companyId,
+    OR: [{ warehouseId: task.warehouseId }, { warehouseId: null }],
+  };
+
+  if (task.scopeType === "CATEGORY" && task.scopeValue) {
+    where.category = task.scopeValue;
+  } else if (task.scopeType === "SUPPLIER" && task.scopeValue) {
+    where.supplier = task.scopeValue;
+  } else if (task.scopeType === "ITEM_LIST" && task.scopeValue) {
+    const ids = task.scopeValue
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (ids.length > 0) {
+      where.id = { in: ids };
+    }
+  }
+
+  return where;
+}
+
+async function getScopedUnscannedItems(
+  task: {
+    companyId: string;
+    warehouseId: string;
+    scopeType: string;
+    scopeValue: string | null;
+  },
+  scannedItemIds: string[]
+) {
+  const where = buildTaskScopeWhere(task);
+  if (scannedItemIds.length > 0) {
+    where.id = where.id
+      ? { in: (where.id.in as string[]).filter((id) => !scannedItemIds.includes(id)) }
+      : { notIn: scannedItemIds };
+  }
+
+  const items = await prisma.item.findMany({
+    where,
+    include: { warehouse: { select: { name: true } } },
+    orderBy: [{ systemQty: "desc" }, { name: "asc" }],
+  });
+
+  return items.map((it) => {
+    const price = it.price ? Number(it.price) : null;
+    const systemQty = Number(it.systemQty) || 0;
+    return {
+      itemId: it.id,
+      itemCode: it.itemCode ?? null,
+      barcode: it.barcode,
+      name: it.name,
+      supplier: it.supplier ?? null,
+      category: it.category ?? null,
+      warehouseName: it.warehouse?.name ?? "عام",
+      systemQty,
+      price,
+      missingValue: price !== null ? systemQty * price : null,
+    };
+  });
 }
 
 // Admin queue of barcodes scanned during audits that had no matching Item.
@@ -354,41 +432,62 @@ router.get("/audit-reports", requireAuth, requireRole("ADMIN", "REVIEWER"), asyn
     orderBy: { startTime: "desc" },
   });
 
-  const payload = tasks.map((task) => {
-    const { totals } = buildTaskAuditReportData(task, task.auditRecords);
-    const isInProgress = task.status === "ASSIGNED" || task.status === "IN_PROGRESS";
-    let lastScanAt: Date | null = null;
-    for (const rec of task.auditRecords) {
-      if (!lastScanAt || rec.deviceTimestamp > lastScanAt) {
-        lastScanAt = rec.deviceTimestamp;
+  const payload = await Promise.all(
+    tasks.map(async (task) => {
+      const { totals } = buildTaskAuditReportData(task, task.auditRecords);
+      const scannedItemIds = Array.from(
+        new Set(task.auditRecords.map((r) => r.itemId).filter((id): id is string => Boolean(id)))
+      );
+      const scopeWhere = buildTaskScopeWhere({
+        companyId,
+        warehouseId: task.warehouseId,
+        scopeType: task.scopeType,
+        scopeValue: task.scopeValue,
+      });
+      if (scannedItemIds.length > 0) {
+        scopeWhere.id = scopeWhere.id
+          ? { in: (scopeWhere.id.in as string[]).filter((id) => !scannedItemIds.includes(id)) }
+          : { notIn: scannedItemIds };
       }
-    }
+      const unscannedCount = await prisma.item.count({ where: scopeWhere });
 
-    return {
-      id: task.id,
-      taskNumber: task.taskNumber,
-      status: task.status,
-      phase: isInProgress ? "IN_PROGRESS" : "COMPLETED",
-      scopeType: task.scopeType,
-      scopeValue: task.scopeValue,
-      locationScope: task.locationScope,
-      startTime: task.startTime,
-      blindCount: task.blindCount,
-      showVarianceAtEnd: task.showVarianceAtEnd,
-      aggregateAcrossLocations: task.aggregateAcrossLocations,
-      generalRecountTolerancePct: task.generalRecountTolerancePct ? Number(task.generalRecountTolerancePct) : null,
-      warehouse: task.warehouse,
-      assignees: task.assignees.map((a) => a.user),
-      latestReport: task.reports[0] ?? null,
-      lastScanAt,
-      ...totals,
-    };
-  });
+      const isInProgress = task.status === "ASSIGNED" || task.status === "IN_PROGRESS";
+      let lastScanAt: Date | null = null;
+      for (const rec of task.auditRecords) {
+        if (!lastScanAt || rec.deviceTimestamp > lastScanAt) {
+          lastScanAt = rec.deviceTimestamp;
+        }
+      }
+
+      return {
+        id: task.id,
+        taskNumber: task.taskNumber,
+        status: task.status,
+        phase: isInProgress ? "IN_PROGRESS" : "COMPLETED",
+        scopeType: task.scopeType,
+        scopeValue: task.scopeValue,
+        locationScope: task.locationScope,
+        startTime: task.startTime,
+        settledAt: task.settledAt,
+        settledById: task.settledById,
+        blindCount: task.blindCount,
+        showVarianceAtEnd: task.showVarianceAtEnd,
+        aggregateAcrossLocations: task.aggregateAcrossLocations,
+        generalRecountTolerancePct: task.generalRecountTolerancePct ? Number(task.generalRecountTolerancePct) : null,
+        warehouse: task.warehouse,
+        assignees: task.assignees.map((a) => a.user),
+        latestReport: task.reports[0] ?? null,
+        lastScanAt,
+        ...totals,
+        unscannedCount,
+      };
+    })
+  );
 
   res.json(payload);
 });
 
-// Full live/completed audit report preview for a specific task
+// Full live/completed audit report preview for a specific task (including unscanned items)
 router.get("/audit-reports/:taskId", requireAuth, requireRole("ADMIN", "REVIEWER"), async (req, res) => {
   const companyId = req.auth!.companyId;
   const task = await prisma.auditTask.findFirst({
@@ -415,6 +514,19 @@ router.get("/audit-reports/:taskId", requireAuth, requireRole("ADMIN", "REVIEWER
   });
 
   const data = buildTaskAuditReportData(task, records);
+  const scannedItemIds = Array.from(
+    new Set(records.map((r) => r.itemId).filter((id): id is string => Boolean(id)))
+  );
+  const unscannedItems = await getScopedUnscannedItems(
+    {
+      companyId,
+      warehouseId: task.warehouseId,
+      scopeType: task.scopeType,
+      scopeValue: task.scopeValue,
+    },
+    scannedItemIds
+  );
+
   const isInProgress = task.status === "ASSIGNED" || task.status === "IN_PROGRESS";
 
   res.json({
@@ -427,6 +539,8 @@ router.get("/audit-reports/:taskId", requireAuth, requireRole("ADMIN", "REVIEWER
       scopeValue: task.scopeValue,
       locationScope: task.locationScope,
       startTime: task.startTime,
+      settledAt: task.settledAt,
+      settledById: task.settledById,
       blindCount: task.blindCount,
       showVarianceAtEnd: task.showVarianceAtEnd,
       aggregateAcrossLocations: task.aggregateAcrossLocations,
@@ -436,7 +550,90 @@ router.get("/audit-reports/:taskId", requireAuth, requireRole("ADMIN", "REVIEWER
       latestReport: task.reports[0] ?? null,
     },
     ...data,
+    unscannedItems,
+    totals: {
+      ...data.totals,
+      unscannedCount: unscannedItems.length,
+    },
   });
+});
+
+// Settle inventory system balances based on audited counts after approval
+router.post("/audit-reports/:taskId/settle", requireAuth, requireRole("ADMIN"), async (req, res) => {
+  const companyId = req.auth!.companyId;
+  const zeroUnscanned = Boolean(req.body?.zeroUnscanned);
+
+  const task = await prisma.auditTask.findFirst({
+    where: { id: req.params.taskId, companyId },
+  });
+  if (!task) return res.status(404).json({ error: "المهمة غير موجودة" });
+  if (task.settledAt) {
+    return res.status(409).json({ error: "تمت تسوية أرصدة هذه المهمة مسبقاً" });
+  }
+  if (task.status === "ASSIGNED" || task.status === "IN_PROGRESS") {
+    return res.status(400).json({ error: "لا يمكن تسوية الأرصدة قبل انتهاء الموظف من الجرد" });
+  }
+
+  const records = await prisma.auditRecord.findMany({
+    where: { taskId: task.id },
+    include: {
+      item: true,
+      employee: { select: { id: true, name: true } },
+    },
+  });
+
+  // Aggregate by itemId across all locations when settling master systemQty
+  const qtyByItemId = new Map<string, number>();
+  for (const r of records) {
+    if (!r.itemId) continue;
+    qtyByItemId.set(r.itemId, (qtyByItemId.get(r.itemId) || 0) + (Number(r.qtyInBaseUnits) || 0));
+  }
+
+  const scannedIds = Array.from(qtyByItemId.keys());
+  const unscannedItems = zeroUnscanned
+    ? await getScopedUnscannedItems(
+        {
+          companyId,
+          warehouseId: task.warehouseId,
+          scopeType: task.scopeType,
+          scopeValue: task.scopeValue,
+        },
+        scannedIds
+      )
+    : [];
+
+  const result = await prisma.$transaction(async (tx) => {
+    let updatedCount = 0;
+    for (const [itemId, countedQty] of qtyByItemId.entries()) {
+      const resUpdate = await tx.item.updateMany({
+        where: { id: itemId, companyId },
+        data: { systemQty: countedQty },
+      });
+      updatedCount += resUpdate.count;
+    }
+
+    let zeroedCount = 0;
+    if (zeroUnscanned && unscannedItems.length > 0) {
+      const resZero = await tx.item.updateMany({
+        where: { id: { in: unscannedItems.map((u) => u.itemId) }, companyId },
+        data: { systemQty: 0 },
+      });
+      zeroedCount = resZero.count;
+    }
+
+    const updatedTask = await tx.auditTask.update({
+      where: { id: task.id },
+      data: {
+        status: "APPROVED",
+        settledAt: new Date(),
+        settledById: req.auth!.userId,
+      },
+    });
+
+    return { task: updatedTask, updatedCount, zeroedCount };
+  });
+
+  res.json(result);
 });
 
 // Export live or completed audit report as Excel (.xlsx) or CSV (.csv with UTF-8 BOM)
@@ -464,13 +661,52 @@ router.get("/audit-reports/:taskId/export", requireAuth, requireRole("ADMIN", "R
   });
 
   const { summary, records: formattedRecords, totals } = buildTaskAuditReportData(task, records);
+  const scannedItemIds = Array.from(
+    new Set(records.map((r) => r.itemId).filter((id): id is string => Boolean(id)))
+  );
+  const unscannedItems = await getScopedUnscannedItems(
+    {
+      companyId,
+      warehouseId: task.warehouseId,
+      scopeType: task.scopeType,
+      scopeValue: task.scopeValue,
+    },
+    scannedItemIds
+  );
+
   const safeTaskNumber = task.taskNumber.replace(/[^\w\u0600-\u06FF-]+/g, "_");
   const isInProgress = task.status === "ASSIGNED" || task.status === "IN_PROGRESS";
   const phaseLabel = isInProgress ? "قيد التنفيذ" : "منفذ";
 
   if (format === "csv") {
     let csvContent = "";
-    if (mode === "detailed") {
+    if (mode === "unscanned") {
+      const headers = [
+        "رمز المادة",
+        "الباركود",
+        "اسم الصنف",
+        "المستودع",
+        "المورد",
+        "المجموعة",
+        "الرصيد النظري",
+        "السعر",
+        "القيمة المفقودة",
+      ];
+      const rows = unscannedItems.map((u) =>
+        [
+          sanitizeCsvText(u.itemCode ?? ""),
+          sanitizeCsvText(u.barcode),
+          sanitizeCsvText(u.name),
+          sanitizeCsvText(u.warehouseName),
+          sanitizeCsvText(u.supplier ?? ""),
+          sanitizeCsvText(u.category ?? ""),
+          Number(u.systemQty ?? 0),
+          u.price !== null ? Number(u.price) : "",
+          u.missingValue !== null ? Number(u.missingValue.toFixed(2)) : "",
+        ].join(",")
+      );
+      csvContent = `\uFEFF${headers.map(sanitizeCsvText).join(",")}\n${rows.join("\n")}`;
+    } else if (mode === "detailed") {
       const headers = [
         "الباركود",
         "رمز المادة",
@@ -481,6 +717,7 @@ router.get("/audit-reports/:taskId/export", requireAuth, requireRole("ADMIN", "R
         "الكمية بالوحدة",
         "الكمية الأساسية",
         "الحالة",
+        "الملاحظات",
         "وقت القراءة",
       ];
       const rows = formattedRecords.map((r) =>
@@ -494,6 +731,7 @@ router.get("/audit-reports/:taskId/export", requireAuth, requireRole("ADMIN", "R
           Number(r.qtyInUnit ?? 0),
           Number(r.qtyInBaseUnits ?? 0),
           sanitizeCsvText(r.condition === "DAMAGED" ? "تالف" : "سليم"),
+          sanitizeCsvText(r.notes ?? ""),
           sanitizeCsvText(new Date(r.deviceTimestamp).toLocaleString("en-GB")),
         ].join(",")
       );
@@ -511,9 +749,11 @@ router.get("/audit-reports/:taskId/export", requireAuth, requireRole("ADMIN", "R
         "الكمية المجرودة",
         "الفرق",
         "نسبة الفرق %",
+        "قيمة الفرق",
         "إعادة عد؟",
         "كمية التالف",
         "عدد القراءات",
+        "الملاحظات",
       ];
       const rows = summary.map((s) =>
         [
@@ -528,9 +768,11 @@ router.get("/audit-reports/:taskId/export", requireAuth, requireRole("ADMIN", "R
           Number(s.countedQty ?? 0),
           Number(s.varianceQty ?? 0),
           Number((s.variancePct ?? 0).toFixed(2)),
+          s.varianceValue !== null ? Number(s.varianceValue.toFixed(2)) : "",
           sanitizeCsvText(s.flaggedForRecount ? "نعم" : "لا"),
           Number(s.damagedQty ?? 0),
           Number(s.scanCount ?? 0),
+          sanitizeCsvText(s.notes.join("؛ ")),
         ].join(",")
       );
       csvContent = `\uFEFF${headers.map(sanitizeCsvText).join(",")}\n${rows.join("\n")}`;
@@ -542,7 +784,7 @@ router.get("/audit-reports/:taskId/export", requireAuth, requireRole("ADMIN", "R
     return res.send(Buffer.from(csvContent, "utf8"));
   }
 
-  // Excel (.xlsx) workbook with RTL worksheets: Summary + Detailed Scans
+  // Excel (.xlsx) workbook with RTL worksheets: Summary + Detailed Scans + Unscanned Items
   const workbook = new ExcelJS.Workbook();
   workbook.creator = "نظام الجرد المخزني";
   workbook.created = new Date();
@@ -551,8 +793,7 @@ router.get("/audit-reports/:taskId/export", requireAuth, requireRole("ADMIN", "R
     views: [{ rightToLeft: true, state: "frozen", ySplit: 4 }],
   });
 
-  // Top Metadata Banner Rows
-  summarySheet.mergeCells("A1:N1");
+  summarySheet.mergeCells("A1:P1");
   const titleCell = summarySheet.getCell("A1");
   titleCell.value = `تقرير جرد مهمة رقم: ${task.taskNumber} (${phaseLabel} — ${STATUS_LABELS_AR[task.status] || task.status})`;
   titleCell.font = { bold: true, size: 13, color: { argb: "FFFFFFFF" } };
@@ -560,9 +801,9 @@ router.get("/audit-reports/:taskId/export", requireAuth, requireRole("ADMIN", "R
   titleCell.alignment = { horizontal: "right", vertical: "middle" };
   summarySheet.getRow(1).height = 28;
 
-  summarySheet.mergeCells("A2:N2");
+  summarySheet.mergeCells("A2:P2");
   const metaCell = summarySheet.getCell("A2");
-  metaCell.value = `المستودع: ${task.warehouse?.name || "—"}   |   عدد الأصناف: ${totals.totalItems}   |   إجمالي النظري: ${totals.totalSystemQty}   |   إجمالي المجرود: ${totals.totalCountedQty}   |   صافي الفرق: ${totals.totalVarianceQty}`;
+  metaCell.value = `المستودع: ${task.warehouse?.name || "—"}   |   الأصناف المجرودة: ${totals.totalItems}   |   لم تُجرد: ${unscannedItems.length}   |   إجمالي النظري: ${totals.totalSystemQty}   |   إجمالي المجرود: ${totals.totalCountedQty}   |   صافي الفرق: ${totals.totalVarianceQty}`;
   metaCell.font = { bold: true, size: 10, color: { argb: "FF1F2937" } };
   metaCell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFF3F4F6" } };
   metaCell.alignment = { horizontal: "right", vertical: "middle" };
@@ -582,9 +823,11 @@ router.get("/audit-reports/:taskId/export", requireAuth, requireRole("ADMIN", "R
     "الكمية المجرودة",
     "الفرق",
     "نسبة الفرق %",
+    "قيمة الفرق",
     "حالة المطابقة",
     "كمية التالف",
     "عدد القراءات",
+    "الملاحظات",
   ];
   const headerRow = summarySheet.addRow(summaryHeaders);
   headerRow.height = 24;
@@ -613,16 +856,18 @@ router.get("/audit-reports/:taskId/export", requireAuth, requireRole("ADMIN", "R
       Number(s.countedQty ?? 0),
       Number(s.varianceQty ?? 0),
       Number((s.variancePct ?? 0).toFixed(2)),
+      s.varianceValue !== null ? Number(s.varianceValue.toFixed(2)) : "",
       s.flaggedForRecount ? "يتطلب إعادة عد" : "مطابق",
       Number(s.damagedQty ?? 0),
       Number(s.scanCount ?? 0),
+      s.notes.join("؛ "),
     ]);
     row.eachCell((cell, colNumber) => {
       cell.alignment = {
-        horizontal: colNumber >= 8 ? "center" : "right",
+        horizontal: colNumber >= 8 && colNumber <= 15 ? "center" : "right",
         vertical: "middle",
       };
-      if (s.flaggedForRecount && colNumber >= 10 && colNumber <= 12) {
+      if (s.flaggedForRecount && colNumber >= 10 && colNumber <= 13) {
         cell.font = { bold: true, color: { argb: "FFDC2626" } };
       }
     });
@@ -631,18 +876,20 @@ router.get("/audit-reports/:taskId/export", requireAuth, requireRole("ADMIN", "R
   summarySheet.columns = [
     { width: 14 },
     { width: 18 },
-    { width: 32 },
+    { width: 30 },
+    { width: 18 },
+    { width: 16 },
     { width: 20 },
     { width: 18 },
-    { width: 22 },
-    { width: 20 },
+    { width: 13 },
     { width: 14 },
+    { width: 11 },
+    { width: 13 },
+    { width: 13 },
     { width: 15 },
     { width: 12 },
-    { width: 14 },
-    { width: 16 },
-    { width: 13 },
-    { width: 13 },
+    { width: 12 },
+    { width: 28 },
   ];
 
   // Sheet 2: Detailed raw scan records
@@ -659,6 +906,7 @@ router.get("/audit-reports/:taskId/export", requireAuth, requireRole("ADMIN", "R
     "الكمية بالوحدة",
     "الكمية الأساسية",
     "الحالة",
+    "الملاحظات",
     "تاريخ ووقت القراءة",
   ];
   const dHeaderRow = detailSheet.addRow(detailHeaders);
@@ -680,11 +928,12 @@ router.get("/audit-reports/:taskId/export", requireAuth, requireRole("ADMIN", "R
       Number(r.qtyInUnit ?? 0),
       Number(r.qtyInBaseUnits ?? 0),
       r.condition === "DAMAGED" ? "تالف" : "سليم",
+      r.notes ?? "",
       new Date(r.deviceTimestamp).toLocaleString("en-GB"),
     ]);
     row.eachCell((cell, colNumber) => {
       cell.alignment = {
-        horizontal: colNumber >= 7 ? "center" : "right",
+        horizontal: colNumber >= 7 && colNumber <= 9 ? "center" : "right",
         vertical: "middle",
       };
       if (r.condition === "DAMAGED" && colNumber === 9) {
@@ -696,14 +945,70 @@ router.get("/audit-reports/:taskId/export", requireAuth, requireRole("ADMIN", "R
   detailSheet.columns = [
     { width: 18 },
     { width: 14 },
-    { width: 32 },
-    { width: 20 },
-    { width: 20 },
+    { width: 30 },
+    { width: 18 },
+    { width: 18 },
     { width: 12 },
     { width: 14 },
     { width: 15 },
-    { width: 12 },
+    { width: 11 },
+    { width: 28 },
     { width: 22 },
+  ];
+
+  // Sheet 3: Unscanned scoped items
+  const unscannedSheet = workbook.addWorksheet("أصناف لم تُجرد", {
+    views: [{ rightToLeft: true, state: "frozen", ySplit: 1 }],
+  });
+  const unscannedHeaders = [
+    "رمز المادة",
+    "الباركود",
+    "اسم الصنف",
+    "المستودع",
+    "المورد",
+    "المجموعة / الفئة",
+    "الرصيد النظري",
+    "السعر",
+    "القيمة المفقودة",
+  ];
+  const uHeaderRow = unscannedSheet.addRow(unscannedHeaders);
+  uHeaderRow.height = 24;
+  uHeaderRow.eachCell((cell) => {
+    cell.font = { bold: true, size: 11, color: { argb: "FFFFFFFF" } };
+    cell.fill = { type: "pattern", pattern: "solid", fgColor: { argb: "FFDC2626" } };
+    cell.alignment = { horizontal: "center", vertical: "middle" };
+  });
+
+  for (const u of unscannedItems) {
+    const row = unscannedSheet.addRow([
+      u.itemCode ?? "",
+      u.barcode,
+      u.name,
+      u.warehouseName,
+      u.supplier ?? "",
+      u.category ?? "",
+      Number(u.systemQty ?? 0),
+      u.price !== null ? Number(u.price) : "",
+      u.missingValue !== null ? Number(u.missingValue.toFixed(2)) : "",
+    ]);
+    row.eachCell((cell, colNumber) => {
+      cell.alignment = {
+        horizontal: colNumber >= 7 ? "center" : "right",
+        vertical: "middle",
+      };
+    });
+  }
+
+  unscannedSheet.columns = [
+    { width: 14 },
+    { width: 18 },
+    { width: 32 },
+    { width: 18 },
+    { width: 18 },
+    { width: 18 },
+    { width: 14 },
+    { width: 12 },
+    { width: 16 },
   ];
 
   const buffer = await workbook.xlsx.writeBuffer();

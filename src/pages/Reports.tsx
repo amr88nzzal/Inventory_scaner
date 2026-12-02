@@ -8,18 +8,21 @@ import {
   Download,
   Eye,
   FileSpreadsheet,
+  PackageX,
   Printer,
   RefreshCw,
+  Scale,
   Search,
   X,
   ZoomIn,
 } from "lucide-react";
 import { api } from "../lib/api";
+import { useAuth } from "../context/AuthContext";
 import { StatusBadge } from "./DashboardHome";
 import PhotoPreviewModal, { PhotoPreviewItem } from "../components/PhotoPreviewModal";
 
 type PhaseFilter = "ALL" | "IN_PROGRESS" | "COMPLETED";
-type PreviewTab = "summary" | "records" | "photos";
+type PreviewTab = "summary" | "records" | "unscanned" | "photos";
 type SummaryFilter = "ALL" | "FLAGGED" | "MATCHED" | "DAMAGED";
 
 function formatDateTime(value?: string | null): string {
@@ -40,6 +43,9 @@ function formatNumber(n: number | null | undefined): string {
 }
 
 export default function Reports() {
+  const { user } = useAuth();
+  const isAdmin = user?.role === "ADMIN";
+
   const [phaseFilter, setPhaseFilter] = useState<PhaseFilter>("ALL");
   const [warehouseFilter, setWarehouseFilter] = useState<string>("");
   const [taskSearch, setTaskSearch] = useState("");
@@ -58,9 +64,14 @@ export default function Reports() {
   const [summarySearch, setSummarySearch] = useState("");
   const [summaryFilter, setSummaryFilter] = useState<SummaryFilter>("ALL");
   const [recordSearch, setRecordSearch] = useState("");
+  const [unscannedSearch, setUnscannedSearch] = useState("");
 
   const [downloadingKey, setDownloadingKey] = useState<string | null>(null);
   const [approvingTask, setApprovingTask] = useState(false);
+  const [showSettleModal, setShowSettleModal] = useState(false);
+  const [zeroUnscannedOnSettle, setZeroUnscannedOnSettle] = useState(false);
+  const [settlingTask, setSettlingTask] = useState(false);
+  const [actionSuccess, setActionSuccess] = useState<string | null>(null);
   const [photoPreview, setPhotoPreview] = useState<{ items: PhotoPreviewItem[]; initialIndex: number } | null>(null);
 
   async function loadReports(keepSelection = true) {
@@ -170,13 +181,26 @@ export default function Reports() {
     const q = recordSearch.trim().toLowerCase();
     if (!q) return rows;
     return rows.filter((r) => {
-      const hay = [r.barcodeScanned, r.itemCode, r.itemName, r.employeeName, r.locationLabel, r.unitName]
+      const hay = [r.barcodeScanned, r.itemCode, r.itemName, r.employeeName, r.locationLabel, r.unitName, r.notes]
         .filter(Boolean)
         .join(" ")
         .toLowerCase();
       return hay.includes(q);
     });
   }, [detail, recordSearch]);
+
+  const filteredUnscanned = useMemo(() => {
+    const rows: any[] = Array.isArray(detail?.unscannedItems) ? detail.unscannedItems : [];
+    const q = unscannedSearch.trim().toLowerCase();
+    if (!q) return rows;
+    return rows.filter((u) => {
+      const hay = [u.itemCode, u.barcode, u.name, u.supplier, u.category, u.warehouseName]
+        .filter(Boolean)
+        .join(" ")
+        .toLowerCase();
+      return hay.includes(q);
+    });
+  }, [detail, unscannedSearch]);
 
   const photoRecords = useMemo(() => {
     const rows: any[] = Array.isArray(detail?.records) ? detail.records : [];
@@ -217,7 +241,7 @@ export default function Reports() {
   async function handleDownload(
     taskId: string,
     format: "xlsx" | "csv",
-    mode: "summary" | "detailed" = "summary",
+    mode: "summary" | "detailed" | "unscanned" = "summary",
     taskNumber?: string
   ) {
     const key = `${taskId}-${format}-${mode}`;
@@ -235,13 +259,37 @@ export default function Reports() {
   async function handleApproveTask(taskId: string) {
     setApprovingTask(true);
     setDetailError(null);
+    setActionSuccess(null);
     try {
       await api.updateTaskStatus(taskId, "APPROVED");
+      setActionSuccess("تم اعتماد تقرير الجرد بنجاح. يمكنك الآن تسوية الأرصدة في النظام.");
       await Promise.all([loadReports(true), loadDetail(taskId)]);
     } catch (err: any) {
       setDetailError(err?.message || "تعذر اعتماد مهمة الجرد.");
     } finally {
       setApprovingTask(false);
+    }
+  }
+
+  async function handleConfirmSettle() {
+    if (!selectedTask) return;
+    setSettlingTask(true);
+    setDetailError(null);
+    setActionSuccess(null);
+    try {
+      const res = await api.settleAuditReport(selectedTask.id, zeroUnscannedOnSettle);
+      setShowSettleModal(false);
+      setZeroUnscannedOnSettle(false);
+      setActionSuccess(
+        `تمت تسوية أرصدة ${formatNumber(res.updatedCount)} صنف بنجاح${
+          res.zeroedCount > 0 ? ` وتصفير ${formatNumber(res.zeroedCount)} صنف غير مجرود` : ""
+        }.`
+      );
+      await Promise.all([loadReports(true), loadDetail(selectedTask.id)]);
+    } catch (err: any) {
+      setDetailError(err?.message || "تعذر تنفيذ تسوية الأرصدة.");
+    } finally {
+      setSettlingTask(false);
     }
   }
 
@@ -360,7 +408,7 @@ export default function Reports() {
                 <th className="px-3 py-2.5 font-semibold whitespace-nowrap">الحالة</th>
                 <th className="px-3 py-2.5 font-semibold whitespace-nowrap">الأصناف / القراءات</th>
                 <th className="px-3 py-2.5 font-semibold whitespace-nowrap">الفعلي / النظري</th>
-                <th className="px-3 py-2.5 font-semibold whitespace-nowrap">فروقات</th>
+                <th className="px-3 py-2.5 font-semibold whitespace-nowrap">فروقات / لم تُجرد</th>
                 <th className="px-3 py-2.5 font-semibold whitespace-nowrap">آخر قراءة</th>
                 <th className="px-3 py-2.5 font-semibold whitespace-nowrap text-left">تحميل ومعاينة</th>
               </tr>
@@ -394,7 +442,10 @@ export default function Reports() {
                       }`}
                     >
                       <td className="px-3 py-2.5 font-mono font-semibold text-ink whitespace-nowrap">
-                        {r.taskNumber}
+                        <div>{r.taskNumber}</div>
+                        {r.settledAt && (
+                          <span className="text-[10px] font-sans text-good font-semibold">✓ تمت التسوية</span>
+                        )}
                       </td>
                       <td className="px-3 py-2.5 whitespace-nowrap">
                         <div className="font-medium text-ink">{r.warehouse?.name || "—"}</div>
@@ -427,11 +478,18 @@ export default function Reports() {
                         <span className="text-graphite/45"> / {formatNumber(r.totalSystemQty)}</span>
                       </td>
                       <td className="px-3 py-2.5 font-mono tabular-nums whitespace-nowrap">
-                        {r.flaggedCount > 0 ? (
-                          <span className="text-warn font-semibold">{formatNumber(r.flaggedCount)} صنف</span>
-                        ) : (
-                          <span className="text-good font-medium">مطابق</span>
-                        )}
+                        <div className="flex flex-col gap-0.5">
+                          {r.flaggedCount > 0 ? (
+                            <span className="text-warn font-semibold">{formatNumber(r.flaggedCount)} فروقات</span>
+                          ) : (
+                            <span className="text-good font-medium">مطابق</span>
+                          )}
+                          {Number(r.unscannedCount) > 0 && (
+                            <span className="text-[11px] text-graphite/65">
+                              لم يُجرد: {formatNumber(r.unscannedCount)}
+                            </span>
+                          )}
+                        </div>
                       </td>
                       <td className="px-3 py-2.5 text-xs text-graphite/70 whitespace-nowrap">
                         {formatDateTime(r.lastScanAt)}
@@ -514,6 +572,15 @@ export default function Reports() {
             </div>
           )}
 
+          {!loadingDetail && actionSuccess && (
+            <div className="text-xs text-good bg-good/10 border border-good/25 rounded-sm px-3 py-2.5 font-medium flex items-center justify-between no-print">
+              <span>{actionSuccess}</span>
+              <button type="button" onClick={() => setActionSuccess(null)} className="opacity-60 hover:opacity-100 cursor-pointer">
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+          )}
+
           {!loadingDetail && selectedTask && totals && (
             <>
               {/* Report Banner & Export Controls */}
@@ -534,6 +601,12 @@ export default function Reports() {
                     >
                       {selectedTask.phase === "IN_PROGRESS" ? "جرد قيد التنفيذ (مباشر)" : "جرد منفذ"}
                     </span>
+                    {selectedTask.settledAt && (
+                      <span className="text-xs font-semibold px-2 py-0.5 rounded-sm border bg-good/10 text-good border-good/25 inline-flex items-center gap-1">
+                        <Scale className="w-3.5 h-3.5" />
+                        <span>تمت التسوية: {formatDateTime(selectedTask.settledAt)}</span>
+                      </span>
+                    )}
                   </div>
                   <div className="text-xs text-graphite/70 flex flex-wrap gap-x-4 gap-y-1">
                     <span>
@@ -623,6 +696,19 @@ export default function Reports() {
                       <span>{approvingTask ? "جارٍ الاعتماد..." : "اعتماد الجرد"}</span>
                     </button>
                   )}
+
+                  {isAdmin &&
+                    !selectedTask.settledAt &&
+                    selectedTask.phase === "COMPLETED" && (
+                      <button
+                        type="button"
+                        onClick={() => setShowSettleModal(true)}
+                        className="bg-signal text-paper hover:bg-ink transition-colors px-3.5 py-2 rounded-sm text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <Scale className="w-3.5 h-3.5" />
+                        <span>تسوية الأرصدة</span>
+                      </button>
+                    )}
                 </div>
               </div>
 
@@ -634,7 +720,7 @@ export default function Reports() {
                     {formatNumber(totals.totalItems)}
                   </div>
                   <div className="text-[11px] text-graphite/60 mt-1">
-                    إجمالي القراءات: {formatNumber(totals.totalRecords)}
+                    إجمالي القراءات: {formatNumber(totals.totalRecords)} · لم تُجرد: {formatNumber(totals.unscannedCount)}
                   </div>
                 </div>
 
@@ -665,6 +751,9 @@ export default function Reports() {
                   </div>
                   <div className="text-[11px] text-graphite/60 mt-1">
                     أصناف مطابقة: {formatNumber(totals.matchedCount)}
+                    {Number(totals.totalVarianceValue) !== 0 && (
+                      <span className="font-mono"> · القيمة: {formatNumber(totals.totalVarianceValue)}</span>
+                    )}
                   </div>
                 </div>
 
@@ -683,7 +772,7 @@ export default function Reports() {
                 </div>
               </div>
 
-              {/* Sub-tabs: Summary vs Detailed Scans vs Uploaded Photos */}
+              {/* Sub-tabs: Summary vs Detailed Scans vs Unscanned Items vs Uploaded Photos */}
               <div className="space-y-3">
                 <div className="flex flex-col md:flex-row md:items-center justify-between gap-3 no-print">
                   <div className="inline-flex flex-wrap border-b border-graphite/15 gap-4">
@@ -708,6 +797,18 @@ export default function Reports() {
                       }`}
                     >
                       سجل القراءات التفصيلي ({formatNumber(detail.records?.length)})
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPreviewTab("unscanned")}
+                      className={`pb-2 text-xs sm:text-sm font-semibold border-b-2 transition-colors cursor-pointer inline-flex items-center gap-1.5 ${
+                        previewTab === "unscanned"
+                          ? "border-signal text-ink"
+                          : "border-transparent text-graphite/60 hover:text-ink"
+                      }`}
+                    >
+                      <PackageX className="w-3.5 h-3.5" />
+                      <span>أصناف لم تُجرد ({formatNumber(detail.unscannedItems?.length)})</span>
                     </button>
                     <button
                       type="button"
@@ -747,6 +848,30 @@ export default function Reports() {
                         <option value="DAMAGED">يحتوي تالف</option>
                       </select>
                     </div>
+                  ) : previewTab === "unscanned" ? (
+                    <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                      <div className="relative">
+                        <Search className="w-3.5 h-3.5 text-graphite/45 absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                        <input
+                          type="text"
+                          value={unscannedSearch}
+                          onChange={(e) => setUnscannedSearch(e.target.value)}
+                          placeholder="بحث في الأصناف غير المجرودة..."
+                          className="border border-graphite/20 rounded-sm pr-8 pl-3 py-1.5 text-xs bg-white focus:border-signal focus:outline-none w-full sm:w-56"
+                        />
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleDownload(selectedTask.id, "csv", "unscanned", selectedTask.taskNumber)
+                        }
+                        disabled={downloadingKey === `${selectedTask.id}-csv-unscanned`}
+                        className="border border-graphite/25 bg-white hover:border-ink text-ink transition-colors px-3 py-1.5 rounded-sm text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50 whitespace-nowrap"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>CSV (أصناف لم تُجرد)</span>
+                      </button>
+                    </div>
                   ) : (
                     <div className="relative">
                       <Search className="w-3.5 h-3.5 text-graphite/45 absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -754,7 +879,7 @@ export default function Reports() {
                         type="text"
                         value={recordSearch}
                         onChange={(e) => setRecordSearch(e.target.value)}
-                        placeholder="بحث بالصنف أو الموظف أو الرف..."
+                        placeholder="بحث بالصنف أو الموظف أو الرف أو الملاحظات..."
                         className="border border-graphite/20 rounded-sm pr-8 pl-3 py-1.5 text-xs bg-white focus:border-signal focus:outline-none w-full sm:w-64"
                       />
                     </div>
@@ -825,6 +950,11 @@ export default function Reports() {
                                 {(s.category || s.supplier) && (
                                   <div className="text-[11px] text-graphite/55">
                                     {[s.category, s.supplier].filter(Boolean).join(" • ")}
+                                  </div>
+                                )}
+                                {Array.isArray(s.notes) && s.notes.length > 0 && (
+                                  <div className="text-[11px] text-signal mt-0.5 truncate max-w-[240px]" title={s.notes.join("؛ ")}>
+                                    ملاحظات: {s.notes.join("؛ ")}
                                   </div>
                                 )}
                               </td>
@@ -903,6 +1033,7 @@ export default function Reports() {
                           <th className="px-3 py-2 font-semibold whitespace-nowrap">الكمية بالوحدة</th>
                           <th className="px-3 py-2 font-semibold whitespace-nowrap">الكمية الأساسية</th>
                           <th className="px-3 py-2 font-semibold whitespace-nowrap">الحالة</th>
+                          <th className="px-3 py-2 font-semibold whitespace-nowrap">الملاحظات</th>
                           <th className="px-3 py-2 font-semibold whitespace-nowrap">وقت القراءة</th>
                         </tr>
                       </thead>
@@ -959,6 +1090,9 @@ export default function Reports() {
                                 <span className="text-xs font-medium text-good">سليم</span>
                               )}
                             </td>
+                            <td className="px-3 py-2 text-xs text-graphite/75 max-w-[180px] truncate" title={rec.notes || ""}>
+                              {rec.notes || "—"}
+                            </td>
                             <td className="px-3 py-2 text-xs text-graphite/70 whitespace-nowrap">
                               {formatDateTime(rec.deviceTimestamp)}
                             </td>
@@ -967,10 +1101,75 @@ export default function Reports() {
 
                         {filteredRecords.length === 0 && (
                           <tr>
-                            <td colSpan={10} className="px-4 py-8 text-center text-xs text-graphite/55">
+                            <td colSpan={11} className="px-4 py-8 text-center text-xs text-graphite/55">
                               {detail.records?.length === 0
                                 ? "لا توجد قراءات مسجلة لهذه المهمة بعد."
                                 : "لا توجد قراءات مطابقة لبحث التصفية."}
+                            </td>
+                          </tr>
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+                )}
+
+                {previewTab === "unscanned" && (
+                  <div className="border border-graphite/15 rounded-sm overflow-x-auto">
+                    <table className="w-full text-xs sm:text-sm">
+                      <thead className="bg-graphite/5 text-graphite/70 text-right border-b border-graphite/10">
+                        <tr>
+                          <th className="px-3 py-2 font-semibold whitespace-nowrap">رمز المادة</th>
+                          <th className="px-3 py-2 font-semibold whitespace-nowrap">الباركود</th>
+                          <th className="px-3 py-2 font-semibold whitespace-nowrap">اسم الصنف</th>
+                          <th className="px-3 py-2 font-semibold whitespace-nowrap">المستودع</th>
+                          <th className="px-3 py-2 font-semibold whitespace-nowrap">المورد</th>
+                          <th className="px-3 py-2 font-semibold whitespace-nowrap">المجموعة</th>
+                          <th className="px-3 py-2 font-semibold whitespace-nowrap">الرصيد النظري</th>
+                          <th className="px-3 py-2 font-semibold whitespace-nowrap">السعر</th>
+                          <th className="px-3 py-2 font-semibold whitespace-nowrap">القيمة الدفترية</th>
+                        </tr>
+                      </thead>
+                      <tbody className="divide-y divide-graphite/10">
+                        {filteredUnscanned.map((u: any) => (
+                          <tr key={u.itemId} className="hover:bg-warn/4">
+                            <td className="px-3 py-2 font-mono text-xs text-graphite whitespace-nowrap">
+                              {u.itemCode || "—"}
+                            </td>
+                            <td className="px-3 py-2 font-mono text-xs text-ink whitespace-nowrap">
+                              {u.barcode}
+                            </td>
+                            <td className="px-3 py-2 font-medium text-ink min-w-[180px]">
+                              {u.name}
+                            </td>
+                            <td className="px-3 py-2 text-xs text-graphite/80 whitespace-nowrap">
+                              {u.warehouseName || "عام"}
+                            </td>
+                            <td className="px-3 py-2 text-xs text-graphite/75 whitespace-nowrap">
+                              {u.supplier || "—"}
+                            </td>
+                            <td className="px-3 py-2 text-xs text-graphite/75 whitespace-nowrap">
+                              {u.category || "—"}
+                            </td>
+                            <td className="px-3 py-2 font-mono tabular-nums font-bold text-warn whitespace-nowrap">
+                              {formatNumber(u.systemQty)}
+                            </td>
+                            <td className="px-3 py-2 font-mono tabular-nums text-xs whitespace-nowrap">
+                              {u.price !== null && u.price !== undefined ? formatNumber(u.price) : "—"}
+                            </td>
+                            <td className="px-3 py-2 font-mono tabular-nums text-xs font-semibold text-ink whitespace-nowrap">
+                              {u.missingValue !== null && u.missingValue !== undefined
+                                ? formatNumber(u.missingValue)
+                                : "—"}
+                            </td>
+                          </tr>
+                        ))}
+
+                        {filteredUnscanned.length === 0 && (
+                          <tr>
+                            <td colSpan={9} className="px-4 py-8 text-center text-xs text-good font-medium">
+                              {(detail.unscannedItems?.length || 0) === 0
+                                ? "تم جرد جميع الأصناف المشمولة في نطاق هذه المهمة بالكامل."
+                                : "لا توجد أصناف غير مجرودة مطابقة لعبارة البحث."}
                             </td>
                           </tr>
                         )}
@@ -1046,6 +1245,79 @@ export default function Reports() {
               </div>
             </>
           )}
+        </div>
+      )}
+
+      {showSettleModal && selectedTask && totals && (
+        <div className="fixed inset-0 bg-ink/75 backdrop-blur-xs z-[100] flex items-center justify-center p-4 animate-fade-in" dir="rtl">
+          <div className="bg-white rounded-sm border border-graphite/20 shadow-2xl max-w-md w-full p-5 space-y-4">
+            <div className="flex items-center justify-between border-b border-graphite/10 pb-3">
+              <div className="flex items-center gap-2.5 text-signal">
+                <Scale className="w-5 h-5" />
+                <h3 className="font-display font-bold text-base text-ink">تأكيد تسوية الأرصدة الدفترية</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowSettleModal(false)}
+                disabled={settlingTask}
+                className="text-graphite/50 hover:text-ink cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="bg-canvas p-3.5 rounded-sm border border-graphite/15 text-xs space-y-1.5">
+              <div className="flex justify-between">
+                <span className="text-graphite/65">رقم المهمة:</span>
+                <span className="font-mono font-bold text-ink">{selectedTask.taskNumber}</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-graphite/65">الأصناف التي ستُحدَّث أرصدتها الفعلية:</span>
+                <span className="font-mono font-bold text-good">{formatNumber(totals.totalItems)} صنف</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-graphite/65">الأصناف غير المجرودة في النطاق:</span>
+                <span className="font-mono font-bold text-warn">{formatNumber(totals.unscannedCount)} صنف</span>
+              </div>
+            </div>
+
+            {Number(totals.unscannedCount) > 0 && (
+              <label className="flex items-start gap-2.5 p-3 rounded-sm border border-warn/25 bg-warn/5 text-xs cursor-pointer select-none">
+                <input
+                  type="checkbox"
+                  checked={zeroUnscannedOnSettle}
+                  onChange={(e) => setZeroUnscannedOnSettle(e.target.checked)}
+                  className="mt-0.5"
+                />
+                <span className="text-ink leading-relaxed">
+                  <strong>تصفير أرصدة الأصناف غير المجرودة</strong> ({formatNumber(totals.unscannedCount)} صنف لم يُمسح في هذه المهمة) وتحويل رصيدها النظري إلى 0.
+                </span>
+              </label>
+            )}
+
+            <p className="text-xs text-graphite/75 leading-relaxed">
+              سيقوم النظام باعتماد المهمة وتحديث حقل <strong>الرصيد النظري</strong> لكل صنف مجرود بالكمية الفعلية المحتسبة. لا يمكن التراجع عن التسوية بعد تنفيذها.
+            </p>
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-graphite/10">
+              <button
+                type="button"
+                onClick={() => setShowSettleModal(false)}
+                disabled={settlingTask}
+                className="px-4 py-2 text-xs font-semibold border border-graphite/25 rounded-sm hover:bg-graphite/5 cursor-pointer"
+              >
+                إلغاء
+              </button>
+              <button
+                type="button"
+                onClick={handleConfirmSettle}
+                disabled={settlingTask}
+                className="bg-signal hover:bg-ink text-paper px-5 py-2 rounded-sm text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50"
+              >
+                {settlingTask ? "جارٍ التسوية..." : "اعتماد وتسوية الأرصدة"}
+              </button>
+            </div>
+          </div>
         </div>
       )}
 
