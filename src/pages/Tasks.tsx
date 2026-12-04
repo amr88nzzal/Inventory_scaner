@@ -7,6 +7,7 @@ import CameraScanner from "../components/CameraScanner";
 import PhotoPreviewModal, { PhotoPreviewItem } from "../components/PhotoPreviewModal";
 import { playSuccessBeep, playErrorBeep } from "../lib/audio";
 import { compressImageFile } from "../lib/imageCompression";
+import { evaluateQuantityExpression, normalizeNumericExpressionInput } from "../lib/mathExpr";
 import {
   cacheItemsForOffline,
   enqueueOfflineScan,
@@ -608,6 +609,7 @@ function AuditCounterModal({
 
   // Camera Barcode Scanner State
   const [showCameraScanner, setShowCameraScanner] = useState(false);
+  const [cameraAutoSave, setCameraAutoSave] = useState(false);
 
   const FOCUS_QTY_STORAGE_KEY = "inventory_focus_qty_after_scan";
 
@@ -640,7 +642,9 @@ function AuditCounterModal({
   // Comprehensive Edit Modal State
   const [editingScan, setEditingScan] = useState<any | null>(null);
   const [editLocation, setEditLocation] = useState<string>("");
-  const [editQty, setEditQty] = useState<number>(1);
+  const [editQtyText, setEditQtyText] = useState<string>("1");
+  const [editUnitName, setEditUnitName] = useState<string>("قطعة");
+  const [editQtyPerUnit, setEditQtyPerUnit] = useState<number>(1);
   const [editCondition, setEditCondition] = useState<"NORMAL" | "DAMAGED">("NORMAL");
   const [editPhotoUrl, setEditPhotoUrl] = useState<string>("");
   const [editNotes, setEditNotes] = useState<string>("");
@@ -652,9 +656,35 @@ function AuditCounterModal({
   const [showFinalSubmitConfirmModal, setShowFinalSubmitConfirmModal] = useState(false);
   const [message, setMessage] = useState<{ type: "success" | "error"; text: string } | null>(null);
   const [recentScans, setRecentScans] = useState<any[]>([]);
+  const [loadingScans, setLoadingScans] = useState(false);
+  const [scanPage, setScanPage] = useState<number>(1);
+  const [scanPageSize, setScanPageSize] = useState<number | "all">(50);
+  const [scanLocationFilter, setScanLocationFilter] = useState<string>("");
   const [recordToDelete, setRecordToDelete] = useState<any | null>(null);
   const [deletingRecord, setDeletingRecord] = useState(false);
   const [tableSearchQuery, setTableSearchQuery] = useState("");
+  const [debouncedTableSearch, setDebouncedTableSearch] = useState("");
+  const [scanMeta, setScanMeta] = useState<{
+    page: number;
+    pageSize: number | "all";
+    totalPages: number;
+    filteredCount: number;
+    filteredQtyInUnit: number;
+    filteredQtyInBaseUnits: number;
+    totalCount: number;
+    totalQtyInUnit: number;
+    totalQtyInBaseUnits: number;
+  }>({
+    page: 1,
+    pageSize: 50,
+    totalPages: 1,
+    filteredCount: 0,
+    filteredQtyInUnit: 0,
+    filteredQtyInBaseUnits: 0,
+    totalCount: 0,
+    totalQtyInUnit: 0,
+    totalQtyInBaseUnits: 0,
+  });
   const [photoPreview, setPhotoPreview] = useState<{ items: PhotoPreviewItem[]; initialIndex: number } | null>(null);
 
   function openScanPhotoPreview(targetRecord: any) {
@@ -684,28 +714,29 @@ function AuditCounterModal({
   const [pendingCategory, setPendingCategory] = useState("");
   const [pendingAccountNo, setPendingAccountNo] = useState("");
   const [pendingUnitName, setPendingUnitName] = useState("قطعة");
-  const [pendingQty, setPendingQty] = useState(1);
+  const [pendingQtyText, setPendingQtyText] = useState("1");
   const [pendingPhotoUrl, setPendingPhotoUrl] = useState("");
   const [pendingPhotoBarcodeUrl, setPendingPhotoBarcodeUrl] = useState("");
 
   const inputRef = React.useRef<HTMLInputElement>(null);
   const qtyInputRef = React.useRef<HTMLInputElement>(null);
 
-  function normalizeQtyText(raw: string): string {
-    const western = raw
-      .replace(/[٠-٩]/g, (d) => String("٠١٢٣٤٥٦٧٨٩".indexOf(d)))
-      .replace(/[٫,]/g, ".");
-    const cleaned = western.replace(/[^0-9.]/g, "");
-    const parts = cleaned.split(".");
-    return parts.length > 2 ? `${parts[0]}.${parts.slice(1).join("")}` : cleaned;
-  }
-
+  const entryQtyEvalObj = React.useMemo(() => evaluateQuantityExpression(entryQtyText), [entryQtyText]);
+  const entryQtyEval = entryQtyEvalObj.value;
+  const hasEntryEquation = entryQtyEvalObj.isExpression;
   const parsedEntryQty = React.useMemo(() => {
     const trimmed = entryQtyText.trim();
     if (!trimmed) return 1;
-    const n = Number(trimmed);
-    return Number.isFinite(n) && n > 0 ? n : 0;
-  }, [entryQtyText]);
+    return entryQtyEval !== null && entryQtyEval > 0 ? entryQtyEval : 0;
+  }, [entryQtyText, entryQtyEval]);
+
+  const editQtyEvalObj = React.useMemo(() => evaluateQuantityExpression(editQtyText), [editQtyText]);
+  const parsedEditQty = editQtyEvalObj.value;
+  const hasEditEquation = editQtyEvalObj.isExpression;
+
+  const pendingQtyEvalObj = React.useMemo(() => evaluateQuantityExpression(pendingQtyText), [pendingQtyText]);
+  const parsedPendingQty = pendingQtyEvalObj.value;
+  const hasPendingEquation = pendingQtyEvalObj.isExpression;
 
   function focusAndSelectQty() {
     setEntryQtyText("1");
@@ -760,24 +791,60 @@ function AuditCounterModal({
     setPendingCategory("");
     setPendingAccountNo("");
     setPendingUnitName("قطعة");
-    setPendingQty(parsedEntryQty > 0 ? parsedEntryQty : 1);
+    setPendingQtyText(String(parsedEntryQty > 0 ? parsedEntryQty : 1));
     setPendingPhotoUrl("");
     setPendingPhotoBarcodeUrl("");
     setShowPendingForm(true);
   }
 
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      setDebouncedTableSearch(tableSearchQuery);
+      setScanPage(1);
+    }, 220);
+    return () => window.clearTimeout(timer);
+  }, [tableSearchQuery]);
+
   const refreshOfflineQueue = useCallback(() => {
     setOfflineQueue(getTaskOfflineQueue(task.id));
   }, [task.id]);
 
-  const loadRecent = useCallback(async () => {
-    try {
-      const scans = await api.getRecentScans(task.id);
-      setRecentScans(Array.isArray(scans) ? scans : []);
-    } catch (err) {
-      console.error(err);
-    }
-  }, [task.id]);
+  const loadRecent = useCallback(
+    async (explicitPage?: number) => {
+      const targetPage = explicitPage ?? scanPage;
+      setLoadingScans(true);
+      try {
+        const data = await api.getTaskScansPaginated(task.id, {
+          page: targetPage,
+          pageSize: scanPageSize,
+          q: debouncedTableSearch,
+          location: scanLocationFilter,
+        });
+        if (data && Array.isArray(data.records)) {
+          setRecentScans(data.records);
+          setScanMeta({
+            page: data.page ?? 1,
+            pageSize: data.pageSize ?? scanPageSize,
+            totalPages: data.totalPages ?? 1,
+            filteredCount: data.filteredCount ?? data.records.length,
+            filteredQtyInUnit: data.filteredQtyInUnit ?? 0,
+            filteredQtyInBaseUnits: data.filteredQtyInBaseUnits ?? 0,
+            totalCount: data.totalCount ?? data.records.length,
+            totalQtyInUnit: data.totalQtyInUnit ?? 0,
+            totalQtyInBaseUnits: data.totalQtyInBaseUnits ?? 0,
+          });
+          if (data.page && data.page !== targetPage) {
+            setScanPage(data.page);
+          }
+        }
+      } catch (err) {
+        console.error(err);
+      } finally {
+        setLoadingScans(false);
+      }
+    },
+    [task.id, scanPage, scanPageSize, debouncedTableSearch, scanLocationFilter]
+  );
 
   const syncQueuedScans = useCallback(async () => {
     const queue = getTaskOfflineQueue(task.id);
@@ -800,7 +867,11 @@ function AuditCounterModal({
       await api.syncScans(payload);
       removeSyncedFromOfflineQueue(queue.map((q) => q.localId));
       refreshOfflineQueue();
-      await loadRecent();
+      if (scanPage !== 1) {
+        setScanPage(1);
+      } else {
+        await loadRecent(1);
+      }
       onScanDone();
       setMessage({
         type: "success",
@@ -814,14 +885,17 @@ function AuditCounterModal({
     } finally {
       setSyncingOffline(false);
     }
-  }, [task.id, refreshOfflineQueue, loadRecent, onScanDone]);
+  }, [task.id, refreshOfflineQueue, loadRecent, onScanDone, scanPage]);
 
   useEffect(() => {
-    loadRecent();
+    void loadRecent();
+  }, [loadRecent]);
+
+  useEffect(() => {
     refreshOfflineQueue();
     // Preload item catalog (including packaging barcodes) for offline search & scanning
     api.listItems().then((list) => cacheItemsForOffline(list)).catch(() => {});
-  }, [task.id, loadRecent, refreshOfflineQueue]);
+  }, [task.id, refreshOfflineQueue]);
 
   useEffect(() => {
     const handleOnline = () => {
@@ -930,6 +1004,73 @@ function AuditCounterModal({
     };
   }
 
+  async function lookupBarcodeDirectly(cleanCode: string): Promise<any | null> {
+    if (typeof navigator !== "undefined" && !navigator.onLine) {
+      return lookupCachedBarcode(cleanCode);
+    }
+    try {
+      return await api.getBarcodeItem(cleanCode);
+    } catch (err: any) {
+      const msg = String(err?.message || "").toLowerCase();
+      if (!msg.includes("not found") && !msg.includes("404")) {
+        return lookupCachedBarcode(cleanCode);
+      }
+      return null;
+    }
+  }
+
+  async function handleCameraBarcodeDetected(barcode: string) {
+    const clean = barcode.trim();
+    if (!clean) return { found: false };
+    if (selectedItem && selectedBarcodeScanned === clean && entryQtyText.trim() !== "1") {
+      return {
+        found: true,
+        name: selectedItem.name,
+        unitSummary: selectedQtyPerUnit > 1 ? `${selectedUnitName} (${selectedQtyPerUnit})` : selectedUnitName,
+      };
+    }
+
+    const item = await lookupBarcodeDirectly(clean);
+    if (!item) {
+      return { found: false };
+    }
+
+    setMessage(null);
+    setQuery(clean);
+    applySelectedItem(item, clean);
+    setSearchResults([]);
+    focusAndSelectQty();
+
+    const matched =
+      item.matchedUnit ||
+      item.units?.find((u: any) => u.barcode && u.barcode === clean) ||
+      item.units?.find((u: any) => u.isBase) ||
+      item.units?.[0];
+    const uName = matched?.unitName || "قطعة";
+    const uQty = Number(matched?.qtyPerUnit) || 1;
+    return {
+      found: true,
+      name: item.name,
+      unitSummary: uQty > 1 ? `${uName} (${uQty})` : uName,
+    };
+  }
+
+  function handleSelectUnitOption(unit: any) {
+    if (!unit) return;
+    setSelectedUnitName(unit.unitName);
+    setSelectedQtyPerUnit(Number(unit.qtyPerUnit) || 1);
+    if (unit.barcode) {
+      setSelectedBarcodeScanned(unit.barcode);
+    } else if (selectedItem?.barcode) {
+      setSelectedBarcodeScanned(selectedItem.barcode);
+    }
+    setMatchedPackagingHint(
+      Number(unit.qtyPerUnit) > 1
+        ? `الوحدة المختارة: ${unit.unitName} (${unit.qtyPerUnit} من الوحدة الأساسية)`
+        : null
+    );
+  }
+
   async function handleBarcodeInputKeyDown(e: React.KeyboardEvent<HTMLInputElement>) {
     if (e.key !== "Enter" || !focusQtyAfterScan) return;
     const cleanQuery = query.trim();
@@ -963,7 +1104,7 @@ function AuditCounterModal({
     if (!cleanQuery || savingScan || resolvingBarcode) return;
 
     if (parsedEntryQty <= 0) {
-      setMessage({ type: "error", text: "يرجى إدخال كمية صالحة أكبر من صفر." });
+      setMessage({ type: "error", text: "يرجى إدخال كمية أو معادلة حسابية صالحة أكبر من صفر (مثل 6*24)." });
       qtyInputRef.current?.focus();
       qtyInputRef.current?.select();
       return;
@@ -1040,7 +1181,11 @@ function AuditCounterModal({
       setPhotoUrl("");
       setNotes("");
       if (!savedOffline) {
-        loadRecent();
+        if (scanPage !== 1) {
+          setScanPage(1);
+        } else {
+          void loadRecent(1);
+        }
         onScanDone();
       }
 
@@ -1095,6 +1240,12 @@ function AuditCounterModal({
       return;
     }
 
+    const qtyValue = parsedPendingQty && parsedPendingQty > 0 ? parsedPendingQty : 0;
+    if (qtyValue <= 0) {
+      setMessage({ type: "error", text: "يرجى إدخال كمية أو معادلة صالحة أكبر من صفر للمادة." });
+      return;
+    }
+
     setSavingScan(true);
     try {
       await api.reportPendingItem({
@@ -1106,7 +1257,7 @@ function AuditCounterModal({
         category: pendingCategory.trim() || undefined,
         accountNo: pendingAccountNo.trim() || undefined,
         unitName: pendingUnitName.trim() || "قطعة",
-        quantity: pendingQty || 1,
+        quantity: qtyValue,
         location: activeLocation,
         photoProductUrl: pendingPhotoUrl,
         photoBarcodeUrl: pendingPhotoBarcodeUrl,
@@ -1126,7 +1277,7 @@ function AuditCounterModal({
       setPendingCategory("");
       setPendingAccountNo("");
       setPendingUnitName("قطعة");
-      setPendingQty(1);
+      setPendingQtyText("1");
       setPendingPhotoUrl("");
       setPendingPhotoBarcodeUrl("");
       loadRecent();
@@ -1184,9 +1335,15 @@ function AuditCounterModal({
 
   // Open full edit modal
   function openEditModal(sc: any) {
+    const derivedQtyPerUnit =
+      sc.qtyInBaseUnits && sc.qtyInUnit && Number(sc.qtyInUnit) > 0
+        ? Number(sc.qtyInBaseUnits) / Number(sc.qtyInUnit)
+        : Number(sc.item?.units?.find((u: any) => u.unitName === sc.unitName)?.qtyPerUnit || 1);
     setEditingScan(sc);
     setEditLocation(sc.locationLabel || sc.location || assignedTaskShelves[0] || "رف 1");
-    setEditQty(sc.qtyInUnit);
+    setEditQtyText(String(sc.qtyInUnit ?? 1));
+    setEditUnitName(sc.unitName || sc.item?.units?.[0]?.unitName || "قطعة");
+    setEditQtyPerUnit(derivedQtyPerUnit || 1);
     setEditCondition(sc.condition || "NORMAL");
     setEditPhotoUrl(sc.photoUrl || "");
     setEditNotes(sc.notes || "");
@@ -1196,10 +1353,16 @@ function AuditCounterModal({
   async function handleSaveFullEdit(e: React.FormEvent) {
     e.preventDefault();
     if (!editingScan) return;
+    if (parsedEditQty === null || parsedEditQty <= 0) {
+      setMessage({ type: "error", text: "يرجى إدخال كمية أو معادلة حسابية صالحة أكبر من صفر (مثل 6*24)." });
+      return;
+    }
     setSavingEdit(true);
     try {
       await api.updateScanRecord(editingScan.id, {
-        qtyInUnit: Number(editQty),
+        qtyInUnit: parsedEditQty,
+        unitName: editUnitName,
+        qtyPerUnit: editQtyPerUnit,
         locationLabel: editLocation,
         condition: editCondition,
         photoUrl: editPhotoUrl.trim() || undefined,
@@ -1451,15 +1614,19 @@ function AuditCounterModal({
                 )}
               </div>
 
-              {/* Camera Scanner Button */}
+              {/* Camera Scanner Toggle Button */}
               <button
                 type="button"
-                onClick={() => setShowCameraScanner(true)}
-                className="bg-ink hover:bg-signal text-paper px-2.5 md:px-3 py-1.5 rounded-sm text-xs font-bold transition-colors flex items-center justify-center gap-1 shrink-0 cursor-pointer shadow-xs border border-white/20"
-                title="مسح الباركود باستخدام كاميرا الهاتف"
+                onClick={() => setShowCameraScanner((v) => !v)}
+                className={`px-2.5 md:px-3 py-1.5 rounded-sm text-xs font-bold transition-colors flex items-center justify-center gap-1 shrink-0 cursor-pointer shadow-xs border ${
+                  showCameraScanner
+                    ? "bg-signal text-paper border-signal"
+                    : "bg-ink hover:bg-signal text-paper border-white/20"
+                }`}
+                title="تشغيل أو إخفاء ماسح الكاميرا المدمج"
               >
                 <span>📷</span>
-                <span className="hidden sm:inline">كاميرا</span>
+                <span className="hidden sm:inline">{showCameraScanner ? "إخفاء الكاميرا" : "كاميرا"}</span>
               </button>
 
               {/* Immediate Save Button right next to search for no scrolling */}
@@ -1473,14 +1640,21 @@ function AuditCounterModal({
               </button>
             </div>
 
-            {/* Live Mobile Camera Scanner Modal */}
+            {/* Compact Inline Camera Barcode Scanner (does NOT cover the screen) */}
             {showCameraScanner && (
               <CameraScanner
                 taskId={task.id}
                 activeShelf={activeLocation || assignedTaskShelves[0] || "رف 1"}
                 assignedWarehouseName={assignedWarehouseName}
+                autoSave={cameraAutoSave}
+                onToggleAutoSave={setCameraAutoSave}
+                onBarcodeDetected={handleCameraBarcodeDetected}
                 onScanDone={() => {
-                  loadRecent();
+                  if (scanPage !== 1) {
+                    setScanPage(1);
+                  } else {
+                    void loadRecent(1);
+                  }
                   refreshOfflineQueue();
                   onScanDone();
                 }}
@@ -1492,26 +1666,44 @@ function AuditCounterModal({
               />
             )}
 
-            {/* Secondary Compact Row: Quantity, Unit, Condition, Notes, Photo */}
+            {/* Secondary Compact Row: Quantity (supports equations like 6*24), Unit, Condition, Notes, Photo */}
             <div className="grid grid-cols-3 md:grid-cols-6 gap-2 text-xs items-end">
               <div>
-                <label className="block text-[10px] font-bold text-graphite/70 mb-0.5">الكمية</label>
+                <div className="flex items-center justify-between gap-1 mb-0.5">
+                  <label className="block text-[10px] font-bold text-graphite/70">الكمية (أو معادلة)</label>
+                  {hasEntryEquation && (
+                    <span
+                      className={`text-[10px] font-mono font-bold px-1 rounded-xs ${
+                        entryQtyEval !== null && entryQtyEval > 0
+                          ? "bg-good/15 text-good"
+                          : "bg-warn/15 text-warn"
+                      }`}
+                    >
+                      {entryQtyEval !== null && entryQtyEval > 0 ? `= ${entryQtyEval}` : "…"}
+                    </span>
+                  )}
+                </div>
                 <input
                   ref={qtyInputRef}
                   type="text"
-                  inputMode="decimal"
+                  inputMode="text"
                   dir="ltr"
                   enterKeyHint="done"
+                  placeholder="1 أو 6*24"
                   required
                   className={`w-full border rounded-sm px-2 py-1 text-sm font-mono font-bold text-signal text-center focus:border-signal focus:outline-none bg-white ${
-                    focusQtyAfterScan && selectedItem ? "border-signal ring-2 ring-signal/25" : "border-graphite/30"
+                    entryQtyText.trim() !== "" && (entryQtyEval === null || entryQtyEval <= 0)
+                      ? "border-warn ring-1 ring-warn/30"
+                      : focusQtyAfterScan && selectedItem
+                      ? "border-signal ring-2 ring-signal/25"
+                      : "border-graphite/30"
                   }`}
                   value={entryQtyText}
                   onFocus={(e) => {
                     const el = e.currentTarget;
                     requestAnimationFrame(() => el.select());
                   }}
-                  onChange={(e) => setEntryQtyText(normalizeQtyText(e.target.value))}
+                  onChange={(e) => setEntryQtyText(normalizeNumericExpressionInput(e.target.value))}
                   onKeyDown={(e) => {
                     if (e.key === "Enter") {
                       e.preventDefault();
@@ -1527,9 +1719,12 @@ function AuditCounterModal({
                   className="w-full border border-graphite/30 rounded-sm px-2 py-1 text-xs font-bold focus:border-signal bg-white"
                   value={selectedUnitName}
                   onChange={(e) => {
-                    setSelectedUnitName(e.target.value);
                     const u = selectedItem?.units?.find((x: any) => x.unitName === e.target.value);
-                    if (u) setSelectedQtyPerUnit(Number(u.qtyPerUnit) || 1);
+                    if (u) {
+                      handleSelectUnitOption(u);
+                    } else {
+                      setSelectedUnitName(e.target.value);
+                    }
                   }}
                 >
                   {selectedItem?.units?.map((u: any) => (
@@ -1596,29 +1791,64 @@ function AuditCounterModal({
             </div>
 
             {selectedItem && (
-              <div className="flex flex-wrap items-center justify-between gap-2 bg-good/10 text-good px-2.5 py-1.5 rounded border border-good/20 text-xs font-bold">
-                <div className="flex flex-wrap items-center gap-2">
-                  <span>تم اختيار: {selectedItem.name} ({selectedItem.barcode})</span>
-                  {selectedQtyPerUnit > 1 && (
-                    <span className="bg-white/80 text-ink px-2 py-0.5 rounded-xs font-mono text-[11px]">
-                      = {((parsedEntryQty || 1) * Number(selectedQtyPerUnit || 1)).toLocaleString("en-US")} بالوحدة الأساسية
-                    </span>
-                  )}
-                  {matchedPackagingHint && (
-                    <span className="text-signal font-semibold text-[11px]">{matchedPackagingHint}</span>
-                  )}
+              <div className="space-y-1.5">
+                <div className="flex flex-wrap items-center justify-between gap-2 bg-good/10 text-good px-2.5 py-1.5 rounded border border-good/20 text-xs font-bold">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <span>تم اختيار: {selectedItem.name} ({selectedBarcodeScanned || selectedItem.barcode})</span>
+                    {(selectedQtyPerUnit > 1 || hasEntryEquation) && (
+                      <span className="bg-white/85 text-ink px-2 py-0.5 rounded-xs font-mono text-[11px]">
+                        {hasEntryEquation && entryQtyEval !== null && entryQtyEval > 0
+                          ? `الكمية: ${entryQtyEval} ${selectedUnitName}`
+                          : `${parsedEntryQty || 1} ${selectedUnitName}`}
+                        {selectedQtyPerUnit > 1
+                          ? ` = ${((parsedEntryQty || 1) * Number(selectedQtyPerUnit || 1)).toLocaleString("en-US")} بالوحدة الأساسية`
+                          : ""}
+                      </span>
+                    )}
+                    {matchedPackagingHint && (
+                      <span className="text-signal font-semibold text-[11px]">{matchedPackagingHint}</span>
+                    )}
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setSelectedItem(null);
+                      setMatchedPackagingHint(null);
+                      setSelectedBarcodeScanned("");
+                    }}
+                    className="text-graphite/60 hover:text-ink font-normal cursor-pointer"
+                  >
+                    تغيير
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setSelectedItem(null);
-                    setMatchedPackagingHint(null);
-                    setSelectedBarcodeScanned("");
-                  }}
-                  className="text-graphite/60 hover:text-ink font-normal"
-                >
-                  تغيير
-                </button>
+
+                {/* Quick 1-tap unit switchers when item defines multiple units (e.g. عبوة vs صندوق) */}
+                {Array.isArray(selectedItem.units) && selectedItem.units.length > 1 && (
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                    <span className="text-graphite/65 font-semibold">تبديل الوحدة السريع:</span>
+                    {selectedItem.units.map((u: any) => {
+                      const active = selectedUnitName === u.unitName;
+                      return (
+                        <button
+                          key={u.id || u.unitName}
+                          type="button"
+                          onClick={() => handleSelectUnitOption(u)}
+                          className={`px-2 py-0.5 rounded-sm border font-semibold cursor-pointer transition-colors inline-flex items-center gap-1 ${
+                            active
+                              ? "bg-signal text-paper border-signal"
+                              : "bg-canvas text-ink border-graphite/20 hover:border-signal"
+                          }`}
+                        >
+                          <span>{u.unitName}</span>
+                          <span className="font-mono text-[10px] opacity-85">({u.qtyPerUnit})</span>
+                          {u.barcode && (
+                            <span className="font-mono text-[10px] opacity-75">· {u.barcode}</span>
+                          )}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
             )}
           </form>
@@ -1688,15 +1918,23 @@ function AuditCounterModal({
                 {/* Quantity & Unit & Supplier/Category */}
                 <div className="grid grid-cols-2 md:grid-cols-4 gap-2">
                   <div>
-                    <label className="block font-bold text-graphite/70 mb-0.5">الكمية المجرودة *</label>
+                    <div className="flex items-center justify-between gap-1 mb-0.5">
+                      <label className="block font-bold text-graphite/70">الكمية المجرودة *</label>
+                      {hasPendingEquation && parsedPendingQty !== null && parsedPendingQty > 0 && (
+                        <span className="text-[10px] font-mono font-bold text-good bg-good/15 px-1 rounded-xs">
+                          = {parsedPendingQty}
+                        </span>
+                      )}
+                    </div>
                     <input
-                      type="number"
-                      step="any"
-                      min="0.01"
+                      type="text"
+                      inputMode="text"
+                      dir="ltr"
+                      placeholder="1 أو 6*24"
                       required
                       className="w-full border border-graphite/30 rounded px-2.5 py-1.5 font-mono font-bold text-signal text-center bg-white text-xs"
-                      value={pendingQty}
-                      onChange={(e) => setPendingQty(Number(e.target.value) || 1)}
+                      value={pendingQtyText}
+                      onChange={(e) => setPendingQtyText(normalizeNumericExpressionInput(e.target.value))}
                     />
                   </div>
                   <div>
@@ -1871,25 +2109,56 @@ function AuditCounterModal({
           </div>
         )}
 
-        {/* Audit Record Items List (Optimized for Mobile Card Layout & Desktop Table Layout) */}
+        {/* Audit Record Items List (All movements with server-side search & pagination) */}
         <div className="bg-white border border-graphite/20 rounded-sm shadow-md overflow-hidden">
           <div className="bg-graphite/5 px-4 py-2.5 border-b border-graphite/15 flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-2">
               <h3 className="font-bold text-ink text-xs md:text-sm flex items-center gap-2">
-                <span>📋 جدول الجرد المسجل</span>
-                <span className="bg-ink text-paper px-2 py-0.5 rounded-full text-[11px] font-mono">{recentScans.length} قراءة</span>
+                <span>📋 جدول الحركات المنفذة</span>
+                <span className="bg-ink text-paper px-2 py-0.5 rounded-full text-[11px] font-mono tabular-nums">
+                  {scanMeta.totalCount.toLocaleString("en-US")} حركة
+                </span>
               </h3>
-              <span className="text-[11px] text-graphite/60 bg-paper px-2 py-0.5 rounded border border-graphite/20 font-mono">
-                مجموع الكميات: <strong className="text-signal">{recentScans.reduce((sum, sc) => sum + (Number(sc.qtyInUnit) || 0), 0)}</strong>
+              <span className="text-[11px] text-graphite/70 bg-paper px-2 py-0.5 rounded border border-graphite/20 font-mono tabular-nums">
+                مجموع الكميات: <strong className="text-signal">{scanMeta.totalQtyInUnit.toLocaleString("en-US")}</strong>
+                {Math.abs(scanMeta.totalQtyInBaseUnits - scanMeta.totalQtyInUnit) > 0.0001 && (
+                  <span className="text-graphite/60 mr-1">
+                    ({scanMeta.totalQtyInBaseUnits.toLocaleString("en-US")} أساسية)
+                  </span>
+                )}
               </span>
+              {(debouncedTableSearch.trim() || scanLocationFilter) && (
+                <span className="text-[11px] bg-signal/10 text-signal px-2 py-0.5 rounded font-semibold tabular-nums">
+                  نتائج التصفية: {scanMeta.filteredCount.toLocaleString("en-US")} حركة
+                </span>
+              )}
             </div>
 
-            {/* In-table search filter */}
-            <div className="flex items-center gap-2">
+            {/* In-table search, location filter & page size selector */}
+            <div className="flex flex-wrap items-center gap-2">
+              {assignedTaskShelves.length > 1 && (
+                <select
+                  value={scanLocationFilter}
+                  onChange={(e) => {
+                    setScanLocationFilter(e.target.value);
+                    setScanPage(1);
+                  }}
+                  className="bg-white border border-graphite/30 rounded px-2 py-1 text-xs font-semibold focus:border-signal cursor-pointer"
+                  title="تصفية حسب الرف أو الموقع"
+                >
+                  <option value="">كل المواقع</option>
+                  {assignedTaskShelves.map((loc) => (
+                    <option key={loc} value={loc}>
+                      📍 {loc}
+                    </option>
+                  ))}
+                </select>
+              )}
+
               <div className="relative">
                 <input
                   type="text"
-                  placeholder="بحث في جدول الجرد (اسم، باركود، رف)..."
+                  placeholder="بحث في كل الحركات (اسم، باركود، رمز، رف)..."
                   value={tableSearchQuery}
                   onChange={(e) => setTableSearchQuery(e.target.value)}
                   className="bg-white border border-graphite/30 rounded px-2.5 py-1 text-xs w-48 md:w-64 focus:border-signal focus:outline-none"
@@ -1898,28 +2167,44 @@ function AuditCounterModal({
                   <button
                     type="button"
                     onClick={() => setTableSearchQuery("")}
-                    className="absolute left-2 top-1/2 -translate-y-1/2 text-graphite/40 hover:text-ink text-xs font-bold"
+                    className="absolute left-2 top-1/2 -translate-y-1/2 text-graphite/40 hover:text-ink text-xs font-bold cursor-pointer"
                   >
                     ✕
                   </button>
                 )}
               </div>
+
+              <select
+                value={String(scanPageSize)}
+                onChange={(e) => {
+                  const val = e.target.value === "all" ? "all" : Number(e.target.value);
+                  setScanPageSize(val);
+                  setScanPage(1);
+                }}
+                className="bg-white border border-graphite/30 rounded px-2 py-1 text-xs font-semibold focus:border-signal cursor-pointer"
+                title="عدد الحركات في الصفحة"
+              >
+                <option value="25">25 / صفحة</option>
+                <option value="50">50 / صفحة</option>
+                <option value="100">100 / صفحة</option>
+                <option value="all">عرض الكل</option>
+              </select>
             </div>
           </div>
 
           {/* MOBILE RESPONSIVE CARD VIEW (Visible on small screens) */}
           <div className="block md:hidden divide-y divide-graphite/15">
-            {recentScans
-              .filter((sc) => {
-                if (!tableSearchQuery.trim()) return true;
-                const q = tableSearchQuery.trim().toLowerCase();
-                const name = (sc.item?.name || "").toLowerCase();
-                const barcode = (sc.barcodeScanned || sc.barcode || "").toLowerCase();
-                const loc = (sc.locationLabel || sc.location || "").toLowerCase();
-                const notes = (sc.notes || "").toLowerCase();
-                return name.includes(q) || barcode.includes(q) || loc.includes(q) || notes.includes(q);
-              })
-              .map((sc) => (
+            {loadingScans && recentScans.length === 0 ? (
+              <div className="p-8 text-center text-graphite/50 text-xs font-semibold">
+                جارٍ تحميل الحركات المنفذة...
+              </div>
+            ) : (
+              recentScans.map((sc, idx) => {
+                const rowNum =
+                  scanMeta.pageSize === "all"
+                    ? idx + 1
+                    : (scanMeta.page - 1) * Number(scanMeta.pageSize) + idx + 1;
+                return (
               <div key={sc.id} className="p-3 hover:bg-signal/5 transition-colors flex items-center justify-between gap-3">
                 {/* FAR RIGHT (أقصى اليمين): Quantity Control with + on top, - on bottom */}
                 <div className="flex flex-col items-center justify-center bg-signal/5 p-1.5 rounded border border-signal/20 shrink-0">
@@ -1941,6 +2226,11 @@ function AuditCounterModal({
                   >
                     <div>{sc.qtyInUnit}</div>
                     <div className="text-[9px] font-sans font-bold text-graphite/70">{sc.unitName || "قطعة"}</div>
+                    {sc.qtyInBaseUnits != null && Math.abs(Number(sc.qtyInBaseUnits) - Number(sc.qtyInUnit)) > 0.0001 && (
+                      <div className="text-[9px] font-mono text-graphite/60">
+                        = {Number(sc.qtyInBaseUnits).toLocaleString("en-US")}
+                      </div>
+                    )}
                   </button>
 
                   {/* - Button on Bottom */}
@@ -1956,9 +2246,10 @@ function AuditCounterModal({
 
                 {/* MIDDLE COLUMN (الوسط): Item details across 2-3 neat lines */}
                 <div className="flex-1 min-w-0 space-y-1 text-xs">
-                  {/* Line 1: Item Name */}
-                  <div className="font-bold text-ink text-sm leading-tight truncate">
-                    {sc.item?.name || "صنف قيد المراجعة"}
+                  {/* Line 1: Index + Item Name */}
+                  <div className="font-bold text-ink text-sm leading-tight truncate flex items-center gap-1.5">
+                    <span className="text-[10px] font-mono text-graphite/50 shrink-0">#{rowNum}</span>
+                    <span className="truncate">{sc.item?.name || "صنف قيد المراجعة"}</span>
                   </div>
 
                   {/* Line 2: Barcode, Supplier, Shelf */}
@@ -2025,11 +2316,15 @@ function AuditCounterModal({
                   </button>
                 </div>
               </div>
-            ))}
+                );
+              })
+            )}
 
-            {recentScans.length === 0 && (
+            {!loadingScans && recentScans.length === 0 && (
               <div className="p-8 text-center text-graphite/40 text-xs font-medium">
-                لا توجد مدخلات جرد مسجلة بعد.
+                {debouncedTableSearch.trim() || scanLocationFilter
+                  ? "لا توجد حركات مطابقة لخيارات البحث الحالية."
+                  : "لا توجد مدخلات جرد مسجلة بعد."}
               </div>
             )}
           </div>
@@ -2039,6 +2334,7 @@ function AuditCounterModal({
             <table className="w-full text-xs text-right border-collapse">
               <thead className="bg-paper text-graphite/70 font-bold border-b border-graphite/15">
                 <tr>
+                  <th className="py-3 px-3 text-center w-12">#</th>
                   <th className="py-3 px-4">الصنف / المادة</th>
                   <th className="py-3 px-4">الباركود</th>
                   <th className="py-3 px-4 text-center">الكمية المعاينة</th>
@@ -2050,18 +2346,17 @@ function AuditCounterModal({
                 </tr>
               </thead>
               <tbody className="divide-y divide-graphite/10">
-                {recentScans
-                  .filter((sc) => {
-                    if (!tableSearchQuery.trim()) return true;
-                    const q = tableSearchQuery.trim().toLowerCase();
-                    const name = (sc.item?.name || "").toLowerCase();
-                    const barcode = (sc.barcodeScanned || sc.barcode || "").toLowerCase();
-                    const loc = (sc.locationLabel || sc.location || "").toLowerCase();
-                    const notes = (sc.notes || "").toLowerCase();
-                    return name.includes(q) || barcode.includes(q) || loc.includes(q) || notes.includes(q);
-                  })
-                  .map((sc) => (
+                {recentScans.map((sc, idx) => {
+                  const rowNum =
+                    scanMeta.pageSize === "all"
+                      ? idx + 1
+                      : (scanMeta.page - 1) * Number(scanMeta.pageSize) + idx + 1;
+                  return (
                   <tr key={sc.id} className="hover:bg-signal/5 transition-colors group">
+                    <td className="py-3 px-3 text-center font-mono text-[11px] text-graphite/45 tabular-nums">
+                      {rowNum}
+                    </td>
+
                     <td onClick={() => openEditModal(sc)} className="py-3 px-4 cursor-pointer">
                       <div className="font-bold text-ink text-sm group-hover:text-signal transition-colors">
                         {sc.item?.name || "صنف قيد المراجعة"}
@@ -2090,9 +2385,14 @@ function AuditCounterModal({
                         <button
                           type="button"
                           onClick={() => openEditModal(sc)}
-                          className="font-mono font-extrabold text-base text-signal px-3 py-1 bg-signal/10 rounded border border-signal/20 hover:bg-signal/20 transition-colors cursor-pointer"
+                          className="font-mono font-extrabold text-base text-signal px-3 py-1 bg-signal/10 rounded border border-signal/20 hover:bg-signal/20 transition-colors cursor-pointer text-center"
                         >
-                          {sc.qtyInUnit} {sc.unitName || "قطعة"}
+                          <div>{sc.qtyInUnit} {sc.unitName || "قطعة"}</div>
+                          {sc.qtyInBaseUnits != null && Math.abs(Number(sc.qtyInBaseUnits) - Number(sc.qtyInUnit)) > 0.0001 && (
+                            <div className="text-[10px] font-mono font-semibold text-graphite/70">
+                              = {Number(sc.qtyInBaseUnits).toLocaleString("en-US")} أساسية
+                            </div>
+                          )}
                         </button>
 
                         <button
@@ -2174,27 +2474,131 @@ function AuditCounterModal({
                       </div>
                     </td>
                   </tr>
-                ))}
+                  );
+                })}
 
-                {recentScans.length === 0 && (
+                {!loadingScans && recentScans.length === 0 && (
                   <tr>
-                    <td colSpan={8} className="py-12 text-center text-graphite/40 font-medium">
-                      لا توجد مدخلات جرد مسجلة في هذه المهمة حتى الآن.
+                    <td colSpan={9} className="py-12 text-center text-graphite/40 font-medium">
+                      {debouncedTableSearch.trim() || scanLocationFilter
+                        ? "لا توجد حركات مطابقة لخيارات البحث الحالية."
+                        : "لا توجد مدخلات جرد مسجلة في هذه المهمة حتى الآن."}
                     </td>
                   </tr>
                 )}
               </tbody>
             </table>
           </div>
+
+          {/* Pagination Footer Bar */}
+          {scanMeta.filteredCount > 0 && (
+            <div className="bg-paper/60 px-4 py-2.5 border-t border-graphite/15 flex flex-wrap items-center justify-between gap-3 text-xs">
+              <div className="text-graphite/70 font-mono tabular-nums">
+                {scanMeta.pageSize === "all" ? (
+                  <span>عرض جميع الحركات ({scanMeta.filteredCount.toLocaleString("en-US")})</span>
+                ) : (
+                  <span>
+                    عرض{" "}
+                    <strong className="text-ink">
+                      {((scanMeta.page - 1) * Number(scanMeta.pageSize) + 1).toLocaleString("en-US")}
+                    </strong>
+                    {" – "}
+                    <strong className="text-ink">
+                      {Math.min(scanMeta.page * Number(scanMeta.pageSize), scanMeta.filteredCount).toLocaleString("en-US")}
+                    </strong>
+                    {" من أصل "}
+                    <strong className="text-signal">{scanMeta.filteredCount.toLocaleString("en-US")}</strong> حركة
+                  </span>
+                )}
+                {loadingScans && <span className="mr-2 text-signal font-sans">· جارٍ التحديث...</span>}
+              </div>
+
+              {scanMeta.totalPages > 1 && (
+                <div className="flex flex-wrap items-center gap-1">
+                  <button
+                    type="button"
+                    disabled={scanMeta.page <= 1 || loadingScans}
+                    onClick={() => setScanPage(1)}
+                    className="px-2 py-1 rounded border border-graphite/25 bg-white hover:border-signal disabled:opacity-40 cursor-pointer text-[11px] font-semibold"
+                  >
+                    الأولى
+                  </button>
+                  <button
+                    type="button"
+                    disabled={scanMeta.page <= 1 || loadingScans}
+                    onClick={() => setScanPage((p) => Math.max(1, p - 1))}
+                    className="px-2.5 py-1 rounded border border-graphite/25 bg-white hover:border-signal disabled:opacity-40 cursor-pointer text-[11px] font-semibold"
+                  >
+                    السابق
+                  </button>
+
+                  {(() => {
+                    const pages: Array<number | "dots"> = [];
+                    const total = scanMeta.totalPages;
+                    const curr = scanMeta.page;
+                    const start = Math.max(1, curr - 2);
+                    const end = Math.min(total, curr + 2);
+                    if (start > 1) {
+                      pages.push(1);
+                      if (start > 2) pages.push("dots");
+                    }
+                    for (let p = start; p <= end; p++) pages.push(p);
+                    if (end < total) {
+                      if (end < total - 1) pages.push("dots");
+                      pages.push(total);
+                    }
+                    return pages.map((p, i) =>
+                      p === "dots" ? (
+                        <span key={`dots-${i}`} className="px-1.5 text-graphite/45">
+                          …
+                        </span>
+                      ) : (
+                        <button
+                          key={p}
+                          type="button"
+                          disabled={loadingScans}
+                          onClick={() => setScanPage(p)}
+                          className={`min-w-[28px] px-2 py-1 rounded border font-mono text-[11px] font-bold cursor-pointer transition-colors ${
+                            p === curr
+                              ? "bg-signal text-paper border-signal"
+                              : "bg-white text-ink border-graphite/25 hover:border-signal"
+                          }`}
+                        >
+                          {p}
+                        </button>
+                      )
+                    );
+                  })()}
+
+                  <button
+                    type="button"
+                    disabled={scanMeta.page >= scanMeta.totalPages || loadingScans}
+                    onClick={() => setScanPage((p) => Math.min(scanMeta.totalPages, p + 1))}
+                    className="px-2.5 py-1 rounded border border-graphite/25 bg-white hover:border-signal disabled:opacity-40 cursor-pointer text-[11px] font-semibold"
+                  >
+                    التالي
+                  </button>
+                  <button
+                    type="button"
+                    disabled={scanMeta.page >= scanMeta.totalPages || loadingScans}
+                    onClick={() => setScanPage(scanMeta.totalPages)}
+                    className="px-2 py-1 rounded border border-graphite/25 bg-white hover:border-signal disabled:opacity-40 cursor-pointer text-[11px] font-semibold"
+                  >
+                    الأخيرة
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
         </div>
       </div>
 
       {/* Bottom Actions Bar: Finish Audit (Temporary or Final) */}
       <div className="bg-ink text-paper px-4 sm:px-6 py-3 border-t border-white/10 flex flex-wrap items-center justify-between gap-3 shrink-0">
         <div className="text-xs text-white/75 font-medium flex items-center gap-2">
-          <span>إجمالي الأصناف المجرودة:</span>
+          <span>إجمالي الحركات المجرودة:</span>
           <span className="bg-white/15 text-white font-mono font-bold px-2.5 py-0.5 rounded-sm text-sm tabular-nums">
-            {recentScans.length} صنف
+            {scanMeta.totalCount.toLocaleString("en-US")} حركة
           </span>
         </div>
 
@@ -2250,13 +2654,13 @@ function AuditCounterModal({
                 <span className="font-bold text-ink">{assignedWarehouseName}</span>
               </div>
               <div className="flex justify-between border-b border-graphite/10 pb-1">
-                <span className="font-bold text-graphite/60">عدد الأصناف المجرودة:</span>
-                <span className="font-bold text-signal">{recentScans.length} صنف</span>
+                <span className="font-bold text-graphite/60">عدد الحركات المجرودة:</span>
+                <span className="font-bold text-signal">{scanMeta.totalCount.toLocaleString("en-US")} حركة</span>
               </div>
               <div className="flex justify-between">
-                <span className="font-bold text-graphite/60">إجمالي الوحدات/القطع:</span>
+                <span className="font-bold text-graphite/60">إجمالي الكميات (أساسية):</span>
                 <span className="font-bold text-good">
-                  {recentScans.reduce((sum, s) => sum + (Number(s.qtyInUnit) || 0), 0)} قطعة
+                  {scanMeta.totalQtyInBaseUnits.toLocaleString("en-US")} قطعة
                 </span>
               </div>
             </div>
@@ -2331,22 +2735,77 @@ function AuditCounterModal({
                   </select>
                 </div>
 
-                {/* Quantity */}
+                {/* Quantity (accepts math expressions like 6*24) */}
                 <div>
-                  <label className="block text-[10px] font-bold text-graphite/70 mb-0.5">الكمية المسجلة</label>
+                  <div className="flex items-center justify-between gap-1 mb-0.5">
+                    <label className="block text-[10px] font-bold text-graphite/70">الكمية (أو معادلة)</label>
+                    {hasEditEquation && (
+                      <span
+                        className={`text-[10px] font-mono font-bold px-1 rounded-xs ${
+                          parsedEditQty !== null && parsedEditQty > 0
+                            ? "bg-good/15 text-good"
+                            : "bg-warn/15 text-warn"
+                        }`}
+                      >
+                        {parsedEditQty !== null && parsedEditQty > 0 ? `= ${parsedEditQty}` : "…"}
+                      </span>
+                    )}
+                  </div>
                   <input
-                    type="number"
-                    step="any"
-                    min="0.01"
+                    type="text"
+                    inputMode="text"
+                    dir="ltr"
+                    placeholder="1 أو 6*24"
                     required
-                    className="w-full border-2 border-signal rounded-sm px-2 py-1 text-sm font-mono font-bold text-signal text-center focus:outline-none bg-white"
-                    value={editQty}
-                    onChange={(e) => setEditQty(parseFloat(e.target.value) || 0)}
+                    className={`w-full border-2 rounded-sm px-2 py-1 text-sm font-mono font-bold text-signal text-center focus:outline-none bg-white ${
+                      parsedEditQty === null || parsedEditQty <= 0 ? "border-warn" : "border-signal"
+                    }`}
+                    value={editQtyText}
+                    onChange={(e) => setEditQtyText(normalizeNumericExpressionInput(e.target.value))}
                   />
                 </div>
 
-                {/* Condition */}
+                {/* Unit Selector */}
                 <div>
+                  <label className="block text-[10px] font-bold text-graphite/70 mb-0.5">الوحدة</label>
+                  <select
+                    className="w-full border border-graphite/30 rounded-sm px-2 py-1 text-xs font-bold bg-white focus:border-signal"
+                    value={editUnitName}
+                    onChange={(e) => {
+                      const nextName = e.target.value;
+                      setEditUnitName(nextName);
+                      const matched = editingScan.item?.units?.find((u: any) => u.unitName === nextName);
+                      if (matched) setEditQtyPerUnit(Number(matched.qtyPerUnit) || 1);
+                    }}
+                  >
+                    {Array.isArray(editingScan.item?.units) && editingScan.item.units.length > 0 ? (
+                      <>
+                        {!editingScan.item.units.some((u: any) => u.unitName === editUnitName) && (
+                          <option value={editUnitName}>
+                            {editUnitName} ({editQtyPerUnit})
+                          </option>
+                        )}
+                        {editingScan.item.units.map((u: any) => (
+                          <option key={u.id || u.unitName} value={u.unitName}>
+                            {u.unitName} ({u.qtyPerUnit})
+                          </option>
+                        ))}
+                      </>
+                    ) : (
+                      <option value={editUnitName}>
+                        {editUnitName} ({editQtyPerUnit})
+                      </option>
+                    )}
+                  </select>
+                  {editQtyPerUnit > 1 && parsedEditQty !== null && parsedEditQty > 0 && (
+                    <div className="text-[10px] text-graphite/65 font-mono mt-0.5">
+                      = {(parsedEditQty * editQtyPerUnit).toLocaleString("en-US")} بالوحدة الأساسية
+                    </div>
+                  )}
+                </div>
+
+                {/* Condition */}
+                <div className="col-span-2">
                   <label className="block text-[10px] font-bold text-graphite/70 mb-0.5">حالة الصنف</label>
                   <select
                     className="w-full border border-graphite/30 rounded-sm px-2 py-1 text-xs font-bold bg-white focus:border-signal"

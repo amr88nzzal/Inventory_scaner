@@ -83,7 +83,8 @@ router.get("/barcode/:barcode", async (req, res) => {
     include: { units: true, warehouse: warehouseSelect },
   });
   if (item) {
-    return res.json({ ...item, matchedUnit: null });
+    const directMatchedUnit = item.units.find((u) => u.barcode && u.barcode === code) || null;
+    return res.json({ ...item, matchedUnit: directMatchedUnit });
   }
 
   // Fallback: match against packaging unit barcodes (باركود التعبئة)
@@ -223,6 +224,12 @@ router.post("/import/csv", requireRole("ADMIN"), upload.single("file"), async (r
       return res.status(400).json({ error: "The uploaded file is empty" });
     }
 
+    interface ExtraUnitRow {
+      unitName: string;
+      qtyPerUnit: number;
+      barcode?: string;
+    }
+
     interface ParsedItemRow {
       barcode: string;
       name: string;
@@ -231,14 +238,12 @@ router.post("/import/csv", requireRole("ADMIN"), upload.single("file"), async (r
       systemQty: number;
       baseUnitName: string;
       itemCode?: string;
-      packUnitName?: string;
-      packQtyPerUnit?: number;
-      packBarcode?: string;
+      extraUnits: ExtraUnitRow[];
     }
 
     const results: { barcode: string; status: "created" | "skipped"; reason?: string }[] = [];
     const candidateRows: ParsedItemRow[] = [];
-    const seenBarcodesInFile = new Set<string>();
+    const candidateByBarcode = new Map<string, ParsedItemRow>();
 
     for (let i = 0; i < rows.length; i++) {
       const cols = rows[i].map((col) => String(col ?? "").trim());
@@ -251,7 +256,7 @@ router.post("/import/csv", requireRole("ADMIN"), upload.single("file"), async (r
       }
 
       // Map columns by position dynamically:
-      // 7+ columns: Barcode | Name | Supplier | Category | SystemQty | BaseUnitName | ItemCode | [PackUnit] | [PackQty] | [PackBarcode]
+      // 7+ columns: Barcode | Name | Supplier | Category | SystemQty | BaseUnitName | ItemCode | [PackUnit] | [PackQty] | [PackBarcode] | [PackUnit2] | [PackQty2] | [PackBarcode2]
       // 6 columns:  Barcode | Name | Supplier | SystemQty | BaseUnitName | ItemCode
       const barcode = cols[0];
       const name = cols[1];
@@ -260,9 +265,7 @@ router.post("/import/csv", requireRole("ADMIN"), upload.single("file"), async (r
       let systemQty = 0;
       let baseUnitName = "قطعة";
       let itemCode: string | undefined;
-      let packUnitName: string | undefined;
-      let packQtyPerUnit: number | undefined;
-      let packBarcode: string | undefined;
+      const rowExtraUnits: ExtraUnitRow[] = [];
 
       if (cols.length >= 7) {
         supplier = cols[2] || undefined;
@@ -270,10 +273,14 @@ router.post("/import/csv", requireRole("ADMIN"), upload.single("file"), async (r
         systemQty = cols[4] ? parseFloat(cols[4]) || 0 : 0;
         baseUnitName = cols[5] || "قطعة";
         itemCode = cols[6] || undefined;
-        packUnitName = cols[7] || undefined;
-        const parsedPackQty = cols[8] ? parseFloat(cols[8]) : NaN;
-        packQtyPerUnit = Number.isFinite(parsedPackQty) && parsedPackQty > 0 ? parsedPackQty : undefined;
-        packBarcode = cols[9] || undefined;
+        for (let uIdx = 7; uIdx + 1 < cols.length; uIdx += 3) {
+          const uName = cols[uIdx];
+          const uQty = cols[uIdx + 1] ? parseFloat(cols[uIdx + 1]) : NaN;
+          const uBarcode = cols[uIdx + 2] || undefined;
+          if (uName && Number.isFinite(uQty) && uQty > 0) {
+            rowExtraUnits.push({ unitName: uName, qtyPerUnit: uQty, barcode: uBarcode });
+          }
+        }
       } else {
         supplier = cols[2] || undefined;
         systemQty = cols[3] ? parseFloat(cols[3]) || 0 : 0;
@@ -286,13 +293,24 @@ router.post("/import/csv", requireRole("ADMIN"), upload.single("file"), async (r
         continue;
       }
 
-      if (seenBarcodesInFile.has(barcode)) {
-        results.push({ barcode, status: "skipped", reason: "duplicate barcode in file" });
+      const existingCandidate = candidateByBarcode.get(barcode);
+      if (existingCandidate) {
+        if (rowExtraUnits.length > 0) {
+          for (const eu of rowExtraUnits) {
+            const dupUnit = existingCandidate.extraUnits.some(
+              (x) => x.unitName === eu.unitName || (eu.barcode && x.barcode === eu.barcode)
+            );
+            if (!dupUnit) {
+              existingCandidate.extraUnits.push(eu);
+            }
+          }
+        } else {
+          results.push({ barcode, status: "skipped", reason: "duplicate barcode in file" });
+        }
         continue;
       }
-      seenBarcodesInFile.add(barcode);
 
-      candidateRows.push({
+      const parsedRow: ParsedItemRow = {
         barcode,
         name,
         supplier,
@@ -300,10 +318,10 @@ router.post("/import/csv", requireRole("ADMIN"), upload.single("file"), async (r
         systemQty,
         baseUnitName,
         itemCode,
-        packUnitName,
-        packQtyPerUnit,
-        packBarcode,
-      });
+        extraUnits: rowExtraUnits,
+      };
+      candidateByBarcode.set(barcode, parsedRow);
+      candidateRows.push(parsedRow);
     }
 
     const CHUNK_SIZE = 1000;
@@ -382,13 +400,13 @@ router.post("/import/csv", requireRole("ADMIN"), upload.single("file"), async (r
                 isBase: true,
                 barcode: null,
               });
-              if (parsedRow?.packUnitName && parsedRow?.packQtyPerUnit) {
+              for (const eu of parsedRow?.extraUnits || []) {
                 unitRows.push({
                   itemId: it.id,
-                  unitName: parsedRow.packUnitName,
-                  qtyPerUnit: parsedRow.packQtyPerUnit,
+                  unitName: eu.unitName,
+                  qtyPerUnit: eu.qtyPerUnit,
                   isBase: false,
-                  barcode: parsedRow.packBarcode || null,
+                  barcode: eu.barcode || null,
                 });
               }
             }

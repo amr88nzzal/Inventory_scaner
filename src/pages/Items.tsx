@@ -80,11 +80,10 @@ export default function Items() {
 
   function downloadSampleCsv() {
     const csvContent =
-      "الباركود;الاسم;المورد;المجموعة/الفئة;الرصيد النظري;الوحدة الأساسية;رمز المادة;وحدة التعبئة;معامل التعبئة;باركود التعبئة\n" +
-      "6253005320152;بسكويت شوكولاتة 200 غرام;شركة الغذاء العربي;البسكويت والحلويات;32;قطعة;1011;كرتونة;24;6253005320999\n" +
-      "6253005320169;بسكويت مالح 200 غرام;شركة الغذاء العربي;البسكويت والحلويات;0;قطعة;1011;;;\n" +
-      "6281034904807;مياه معدنية طبيعية 330 مل;مصنع مياه الهناء;المشروبات والعصائر;150;عبوة;2055;صندوق;40;6281034904999\n" +
-      "6281034911522;عصير برتقال طبيعي 1 لتر;مصنع مياه الهناء;المشروبات والعصائر;32;علبة;2055;كرتونة;12;6281034911999";
+      "الباركود;الاسم;المورد;المجموعة/الفئة;الرصيد النظري;الوحدة الأساسية;رمز المادة;وحدة التعبئة;معامل التعبئة;باركود التعبئة;وحدة التعبئة 2;معامل التعبئة 2;باركود التعبئة 2\n" +
+      "6281034904807;مياه معدنية طبيعية 330 مل;مصنع مياه الهناء;المشروبات والعصائر;150;عبوة;2055;صندوق;24;6281034904999;;;\n" +
+      "6253005320152;بسكويت شوكولاتة 200 غرام;شركة الغذاء العربي;البسكويت والحلويات;32;قطعة;1011;عبوة;6;6253005320888;صندوق;24;6253005320999\n" +
+      "6281034911522;عصير برتقال طبيعي 1 لتر;مصنع مياه الهناء;المشروبات والعصائر;32;علبة;2056;كرتونة;12;6281034911999;;;";
 
     const blob = new Blob(["\uFEFF" + csvContent], { type: "text/csv;charset=utf-8;" });
     const url = URL.createObjectURL(blob);
@@ -623,7 +622,7 @@ function ItemFormModal({
   function addPackagingUnit() {
     setUnits((prev) => [
       ...prev,
-      { unitName: "كرتونة", qtyPerUnit: 12, isBase: false, barcode: "" },
+      { unitName: "صندوق", qtyPerUnit: 24, isBase: false, barcode: "" },
     ]);
   }
 
@@ -671,6 +670,24 @@ function ItemFormModal({
 
     if (!sanitizedUnits.some((u) => u.isBase)) {
       sanitizedUnits[0].isBase = true;
+    }
+
+    const seenUnitBarcodes = new Set<string>();
+    const mainBarcode = form.barcode.trim();
+    for (const u of sanitizedUnits) {
+      if (!u.isBase && u.barcode && u.barcode === mainBarcode) {
+        setError(`باركود وحدة (${u.unitName}) يطابق الباركود الأساسي للصنف — يرجى إدخال باركود مختلف لكل وحدة تعبئة.`);
+        setSaving(false);
+        return;
+      }
+      if (u.barcode) {
+        if (seenUnitBarcodes.has(u.barcode)) {
+          setError(`الباركود (${u.barcode}) مكرر بين وحدات هذا الصنف — يرجى تخصيص باركود مستقل لكل وحدة.`);
+          setSaving(false);
+          return;
+        }
+        seenUnitBarcodes.add(u.barcode);
+      }
     }
 
     const parsedPrice = form.price.trim() === "" ? null : Number(form.price);
@@ -825,11 +842,11 @@ function ItemFormModal({
 
           {/* Multi-unit & Packaging Barcodes Section */}
           <div className="border border-graphite/15 rounded-sm bg-canvas p-3.5 space-y-2.5">
-            <div className="flex items-center justify-between">
+            <div className="flex flex-wrap items-center justify-between gap-2">
               <div>
-                <h4 className="text-xs font-bold text-ink">وحدات القياس وباركود التعبئة</h4>
+                <h4 className="text-xs font-bold text-ink">وحدات القياس وباركود كل وحدة (عبوة، صندوق...)</h4>
                 <p className="text-[11px] text-graphite/60">
-                  أضف وحدات كبرى (مثل الكرتونة أو الصندوق) مع معامل التحويل وباركود التعبئة للتعرف التلقائي عند المسح.
+                  عرّف الوحدة الأساسية (مثل عبوة = 1) وأضف وحدات التعبئة (مثل صندوق = 24 عبوة) مع باركود خاص بكل وحدة للتعرف التلقائي عند المسح.
                 </p>
               </div>
               <button
@@ -844,20 +861,20 @@ function ItemFormModal({
 
             <div className="space-y-2">
               {units.map((u, idx) => (
-                <div key={idx} className="grid grid-cols-12 gap-2 items-center bg-white border border-graphite/15 rounded-sm p-2">
-                  <div className="col-span-3">
-                    <label className="block text-[10px] text-graphite/65 mb-0.5">اسم الوحدة</label>
+                <div key={idx} className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center bg-white border border-graphite/15 rounded-sm p-2.5">
+                  <div className="sm:col-span-3">
+                    <label className="block text-[10px] text-graphite/65 mb-0.5">اسم الوحدة *</label>
                     <input
                       type="text"
                       required
                       value={u.unitName}
                       onChange={(e) => updateUnit(idx, { unitName: e.target.value })}
-                      placeholder="كرتونة..."
+                      placeholder={u.isBase ? "عبوة / قطعة..." : "صندوق / كرتونة..."}
                       className="w-full border border-graphite/25 rounded-sm px-2 py-1 text-xs font-semibold focus:border-signal outline-none"
                     />
                   </div>
-                  <div className="col-span-3">
-                    <label className="block text-[10px] text-graphite/65 mb-0.5">معامل التعبئة</label>
+                  <div className="sm:col-span-3">
+                    <label className="block text-[10px] text-graphite/65 mb-0.5">كم تساوي من الأساسية</label>
                     <input
                       type="number"
                       step="any"
@@ -869,17 +886,19 @@ function ItemFormModal({
                       className="w-full border border-graphite/25 rounded-sm px-2 py-1 text-xs font-mono text-center focus:border-signal outline-none disabled:bg-canvas"
                     />
                   </div>
-                  <div className="col-span-4">
-                    <label className="block text-[10px] text-graphite/65 mb-0.5">باركود التعبئة (اختياري)</label>
+                  <div className="sm:col-span-4">
+                    <label className="block text-[10px] text-graphite/65 mb-0.5">
+                      {u.isBase ? "باركود الوحدة (اختياري)" : "باركود التعبئة الخاص (اختياري)"}
+                    </label>
                     <input
                       type="text"
                       value={u.barcode}
                       onChange={(e) => updateUnit(idx, { barcode: e.target.value })}
-                      placeholder="628..."
+                      placeholder={u.isBase ? (form.barcode || "الباركود الأساسي افتراضياً") : "مثال: باركود الصندوق..."}
                       className="w-full border border-graphite/25 rounded-sm px-2 py-1 text-xs font-mono focus:border-signal outline-none"
                     />
                   </div>
-                  <div className="col-span-2 flex items-center justify-end gap-1.5 pt-3">
+                  <div className="sm:col-span-2 flex items-center justify-between sm:justify-end gap-1.5 sm:pt-3">
                     <label className="inline-flex items-center gap-1 text-[10px] font-semibold text-graphite cursor-pointer" title="وحدة أساسية">
                       <input
                         type="radio"

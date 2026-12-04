@@ -182,7 +182,19 @@ export const api = {
   syncScans: (records: object[]) => request("/audit-records/sync", { method: "POST", body: JSON.stringify({ records }) }),
   updateScanRecord: (id: string, payload: object) => request(`/audit-records/${id}`, { method: "PATCH", body: JSON.stringify(payload) }),
   deleteScanRecord: (id: string) => request(`/audit-records/${id}`, { method: "DELETE" }),
-  getRecentScans: (taskId: string) => request(`/audit-records/task/${taskId}/recent?limit=50`),
+  getRecentScans: (taskId: string) => request(`/audit-records/task/${taskId}/recent?limit=1000`),
+  getTaskScansPaginated: (
+    taskId: string,
+    params: { page?: number; pageSize?: number | "all"; q?: string; location?: string } = {}
+  ) => {
+    const search = new URLSearchParams();
+    search.set("paginated", "true");
+    if (params.page) search.set("page", String(params.page));
+    if (params.pageSize) search.set("pageSize", String(params.pageSize));
+    if (params.q && params.q.trim()) search.set("q", params.q.trim());
+    if (params.location && params.location.trim()) search.set("location", params.location.trim());
+    return request(`/audit-records/task/${taskId}/recent?${search.toString()}`);
+  },
   reportPendingItem: (payload: object) => request("/audit-records/pending-items", { method: "POST", body: JSON.stringify(payload) }),
 
   listPendingItems: () => request("/pending-items"),

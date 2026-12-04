@@ -105,7 +105,12 @@ export function lookupCachedBarcode(code: string): (any & { matchedUnit?: any | 
   if (!clean) return null;
   const items = getCachedOfflineItems();
   const direct = items.find((it) => it.barcode === clean);
-  if (direct) return { ...direct, matchedUnit: null };
+  if (direct) {
+    const directUnitMatch = Array.isArray(direct.units)
+      ? direct.units.find((u: any) => u.barcode && u.barcode === clean) || null
+      : null;
+    return { ...direct, matchedUnit: directUnitMatch };
+  }
 
   for (const it of items) {
     const unitMatch = Array.isArray(it.units)

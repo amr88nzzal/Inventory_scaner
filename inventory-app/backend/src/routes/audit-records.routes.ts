@@ -101,7 +101,7 @@ router.post("/", async (req, res) => {
       notes: r.notes?.trim() ? r.notes.trim() : undefined,
       deviceTimestamp: new Date(r.deviceTimestamp),
     },
-    include: { item: true, employee: { select: { id: true, name: true } } },
+    include: { item: { include: { units: true } }, employee: { select: { id: true, name: true } } },
   });
   res.status(201).json(record);
 });
@@ -144,7 +144,7 @@ router.patch("/:id", async (req, res) => {
       photoUrl: parsed.data.photoUrl ?? record.photoUrl,
       notes: parsed.data.notes !== undefined ? (parsed.data.notes?.trim() || null) : record.notes,
     },
-    include: { item: true, employee: { select: { id: true, name: true } } },
+    include: { item: { include: { units: true } }, employee: { select: { id: true, name: true } } },
   });
   res.json(updated);
 });
@@ -169,23 +169,99 @@ router.delete("/:id", async (req, res) => {
   }
 });
 
-// The scans for a task, for the audit records table and recent activity list
+// The scans for a task, supporting full pagination + search + exact totals
 router.get("/task/:taskId/recent", async (req, res) => {
-  const limit = Math.min(Number(req.query.limit ?? 500), 1000);
-  const whereClause: any = { taskId: req.params.taskId };
-  if (req.query.employeeId) {
-    whereClause.employeeId = String(req.query.employeeId);
-  } else if (req.auth?.role !== "ADMIN" && req.auth?.role !== "REVIEWER") {
-    whereClause.employeeId = req.auth!.userId;
+  const task = await prisma.auditTask.findFirst({
+    where: { id: req.params.taskId, companyId: req.auth!.companyId },
+    select: { id: true },
+  });
+  if (!task) {
+    return res.status(404).json({ error: "مهمة الجرد غير موجودة" });
   }
 
+  const baseWhere: any = { taskId: req.params.taskId };
+  if (req.query.employeeId) {
+    baseWhere.employeeId = String(req.query.employeeId);
+  } else if (req.auth?.role !== "ADMIN" && req.auth?.role !== "REVIEWER") {
+    baseWhere.employeeId = req.auth!.userId;
+  }
+
+  const isPaginated = req.query.paginated === "true" || req.query.paginated === "1";
+
+  if (!isPaginated) {
+    const limit = req.query.limit === "all" ? 5000 : Math.min(Number(req.query.limit ?? 1000), 5000);
+    const records = await prisma.auditRecord.findMany({
+      where: baseWhere,
+      orderBy: [{ deviceTimestamp: "desc" }, { id: "desc" }],
+      take: limit,
+      include: { item: { include: { units: true } }, employee: { select: { id: true, name: true } } },
+    });
+    return res.json(records);
+  }
+
+  const q = String(req.query.q || "").trim();
+  const locationFilter = String(req.query.location || "").trim();
+
+  const filteredWhere: any = { ...baseWhere };
+  if (locationFilter) {
+    filteredWhere.locationLabel = locationFilter;
+  }
+  if (q) {
+    filteredWhere.OR = [
+      { barcodeScanned: { contains: q, mode: "insensitive" } },
+      { locationLabel: { contains: q, mode: "insensitive" } },
+      { notes: { contains: q, mode: "insensitive" } },
+      { item: { name: { contains: q, mode: "insensitive" } } },
+      { item: { itemCode: { contains: q, mode: "insensitive" } } },
+      { item: { barcode: { contains: q, mode: "insensitive" } } },
+    ];
+  }
+
+  const [overallAgg, filteredAgg] = await Promise.all([
+    prisma.auditRecord.aggregate({
+      where: baseWhere,
+      _count: { _all: true },
+      _sum: { qtyInUnit: true, qtyInBaseUnits: true },
+    }),
+    prisma.auditRecord.aggregate({
+      where: filteredWhere,
+      _count: { _all: true },
+      _sum: { qtyInUnit: true, qtyInBaseUnits: true },
+    }),
+  ]);
+
+  const filteredCount = filteredAgg._count._all;
+  const rawPageSize = String(req.query.pageSize || "50");
+  const showAll = rawPageSize === "all";
+  const pageSize = showAll
+    ? Math.max(filteredCount, 1)
+    : Math.min(Math.max(10, Number(rawPageSize) || 50), 500);
+  const totalPages = showAll ? 1 : Math.max(1, Math.ceil(filteredCount / pageSize));
+  const requestedPage = Math.max(1, Number(req.query.page) || 1);
+  const safePage = Math.min(requestedPage, totalPages);
+  const skip = showAll ? 0 : (safePage - 1) * pageSize;
+  const take = showAll ? 5000 : pageSize;
+
   const records = await prisma.auditRecord.findMany({
-    where: whereClause,
-    orderBy: { deviceTimestamp: "desc" },
-    take: limit,
-    include: { item: true, employee: { select: { id: true, name: true } } },
+    where: filteredWhere,
+    orderBy: [{ deviceTimestamp: "desc" }, { id: "desc" }],
+    skip,
+    take,
+    include: { item: { include: { units: true } }, employee: { select: { id: true, name: true } } },
   });
-  res.json(records);
+
+  res.json({
+    records,
+    page: safePage,
+    pageSize: showAll ? "all" : pageSize,
+    totalPages,
+    filteredCount,
+    filteredQtyInUnit: Number(filteredAgg._sum.qtyInUnit ?? 0),
+    filteredQtyInBaseUnits: Number(filteredAgg._sum.qtyInBaseUnits ?? 0),
+    totalCount: overallAgg._count._all,
+    totalQtyInUnit: Number(overallAgg._sum.qtyInUnit ?? 0),
+    totalQtyInBaseUnits: Number(overallAgg._sum.qtyInBaseUnits ?? 0),
+  });
 });
 
 const pendingItemSchema = z.object({

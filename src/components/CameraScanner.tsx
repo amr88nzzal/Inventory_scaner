@@ -25,10 +25,20 @@ import { playSuccessBeep, playErrorBeep } from "../lib/audio";
 import { api } from "../lib/api";
 import { enqueueOfflineScan, lookupCachedBarcode } from "../lib/offlineQueue";
 
+export interface CameraDetectedResult {
+  found: boolean;
+  name?: string;
+  unitSummary?: string;
+  offlineQueued?: boolean;
+}
+
 interface CameraScannerProps {
   taskId: string;
   activeShelf: string;
-  assignedWarehouseName: string;
+  assignedWarehouseName?: string;
+  autoSave?: boolean;
+  onToggleAutoSave?: (next: boolean) => void;
+  onBarcodeDetected?: (barcode: string) => Promise<CameraDetectedResult | void> | CameraDetectedResult | void;
   onScanDone: () => void;
   onUnknownBarcode?: (barcode: string) => void;
   onClose: () => void;
@@ -38,7 +48,7 @@ interface LastScannedBanner {
   barcode: string;
   name?: string;
   unitSummary?: string;
-  status: "SUCCESS" | "OFFLINE_QUEUED" | "UNKNOWN" | "ERROR";
+  status: "SUCCESS" | "FILLED" | "OFFLINE_QUEUED" | "UNKNOWN" | "ERROR";
   time: string;
 }
 
@@ -145,29 +155,31 @@ function decodeCanvasWithZxing(
 
 function formatCameraErrorMessage(err: any): string {
   if (typeof window !== "undefined" && !window.isSecureContext) {
-    return "يتطلب البث المباشر للكاميرا فتح النظام عبر رابط آمن (HTTPS). يمكنك فتح النظام عبر HTTPS أو استخدام زر «مسح من صورة» لقراءة الباركود فوراً.";
+    return "يتطلب البث المباشر للكاميرا فتح النظام عبر رابط آمن (HTTPS). يمكنك استخدام زر «من صورة» لقراءة الباركود فوراً.";
   }
   const name = String(err?.name || "");
   const msg = String(err?.message || "").toLowerCase();
   if (name === "NotAllowedError" || name === "PermissionDeniedError" || msg.includes("permission")) {
-    return "تم رفض صلاحية الكاميرا. يرجى السماح بالوصول للكاميرا من إعدادات المتصفح ثم الضغط على إعادة المحاولة.";
+    return "تم رفض صلاحية الكاميرا. اسمح بالوصول للكاميرا من إعدادات المتصفح ثم اضغط إعادة المحاولة.";
   }
   if (name === "NotFoundError" || name === "DevicesNotFoundError") {
     return "لم يتم العثور على كاميرا متاحة على هذا الجهاز.";
   }
   if (name === "NotReadableError" || name === "TrackStartError") {
-    return "الكاميرا مشغولة حالياً من تطبيق أو نافذة أخرى. أغلقها ثم اضغط إعادة المحاولة.";
+    return "الكاميرا مشغولة حالياً من تطبيق أو نافذة أخرى. أغلقها ثم أعد المحاولة.";
   }
   if (name === "OverconstrainedError") {
-    return "إعدادات الكاميرا المطلوبة غير مدعومة على هذا الجهاز. جرب تبديل الكاميرا أو المسح من صورة.";
+    return "إعدادات الكاميرا المطلوبة غير مدعومة. جرّب تبديل الكاميرا أو القراءة من صورة.";
   }
-  return err?.message || "تعذر تشغيل كاميرا الهاتف. يرجى التحقق من أذونات الكاميرا أو استخدام خيار المسح من صورة.";
+  return err?.message || "تعذر تشغيل الكاميرا. تحقق من الصلاحيات أو استخدم القراءة من صورة.";
 }
 
 export default function CameraScanner({
   taskId,
   activeShelf,
-  assignedWarehouseName,
+  autoSave = false,
+  onToggleAutoSave,
+  onBarcodeDetected,
   onScanDone,
   onUnknownBarcode,
   onClose,
@@ -199,6 +211,10 @@ export default function CameraScanner({
 
   const activeShelfRef = useRef(activeShelf);
   activeShelfRef.current = activeShelf;
+  const autoSaveRef = useRef(autoSave);
+  autoSaveRef.current = autoSave;
+  const onBarcodeDetectedRef = useRef(onBarcodeDetected);
+  onBarcodeDetectedRef.current = onBarcodeDetected;
   const onScanDoneRef = useRef(onScanDone);
   onScanDoneRef.current = onScanDone;
 
@@ -235,7 +251,8 @@ export default function CameraScanner({
       if (!cleanText) return;
 
       const now = Date.now();
-      if (cleanText === lastBarcodeRef.current && now - lastScanTimeRef.current < 1800) {
+      const cooldownMs = autoSaveRef.current ? 1800 : 2800;
+      if (cleanText === lastBarcodeRef.current && now - lastScanTimeRef.current < cooldownMs) {
         return;
       }
       if (lookupInFlightRef.current) return;
@@ -251,6 +268,33 @@ export default function CameraScanner({
       });
 
       try {
+        // Form-fill mode: populate search box, auto-select unit, and focus quantity
+        if (!autoSaveRef.current && onBarcodeDetectedRef.current) {
+          const outcome = await onBarcodeDetectedRef.current(cleanText);
+          if (!isMountedRef.current) return;
+
+          if (outcome && !outcome.found) {
+            playErrorBeep();
+            setLastScanned({
+              barcode: cleanText,
+              name: "باركود غير مسجّل بالنظام",
+              status: "UNKNOWN",
+              time: timeLabel,
+            });
+          } else {
+            playSuccessBeep();
+            setLastScanned({
+              barcode: cleanText,
+              name: outcome?.name || cleanText,
+              unitSummary: outcome?.unitSummary,
+              status: "FILLED",
+              time: timeLabel,
+            });
+          }
+          return;
+        }
+
+        // Instant auto-save (+1) mode
         let item: any = null;
         let offlineMode = typeof navigator !== "undefined" && !navigator.onLine;
 
@@ -352,7 +396,6 @@ export default function CameraScanner({
         frameCounterRef.current += 1;
         const count = frameCounterRef.current;
 
-        // 1. Hardware-accelerated native BarcodeDetector on full-resolution video frame
         if (nativeDetectorRef.current) {
           try {
             const barcodes = await nativeDetectorRef.current.detect(video);
@@ -375,19 +418,18 @@ export default function CameraScanner({
           }
         }
 
-        // 2. High-resolution central crop (or full frame every 6th tick) decoded by ZXing
         if (!detected && zxingReaderRef.current) {
           const vw = video.videoWidth;
           const vh = video.videoHeight;
           const useFullFrame = count % 6 === 0;
-          const cropW = useFullFrame ? vw : Math.floor(vw * 0.88);
-          const cropH = useFullFrame ? vh : Math.floor(vh * 0.58);
+          const cropW = useFullFrame ? vw : Math.floor(vw * 0.9);
+          const cropH = useFullFrame ? vh : Math.floor(vh * 0.52);
           const sx = useFullFrame ? 0 : Math.floor((vw - cropW) / 2);
           const sy = useFullFrame ? 0 : Math.floor((vh - cropH) / 2);
 
           const scale = cropW > 1280 ? 1280 / cropW : 1;
           const outW = Math.max(320, Math.floor(cropW * scale));
-          const outH = Math.max(200, Math.floor(cropH * scale));
+          const outH = Math.max(180, Math.floor(cropH * scale));
 
           if (!canvasRef.current) {
             canvasRef.current = document.createElement("canvas");
@@ -402,7 +444,6 @@ export default function CameraScanner({
             ctx.drawImage(video, sx, sy, cropW, cropH, 0, 0, outW, outH);
             detected = decodeCanvasWithZxing(zxingReaderRef.current, canvas, count % 2 === 0);
 
-            // Try 90-degree rotated scan every 4th frame for vertical barcodes on boxes
             if (!detected && count % 4 === 0) {
               if (!rotatedCanvasRef.current) {
                 rotatedCanvasRef.current = document.createElement("canvas");
@@ -527,7 +568,7 @@ export default function CameraScanner({
         try {
           await video.play();
         } catch {
-          // Autoplay attribute handles playback if play() rejects during mount transition
+          // Autoplay attribute handles playback
         }
       }
 
@@ -560,7 +601,6 @@ export default function CameraScanner({
         }
       }
 
-      // Enumerate devices AFTER permission has been granted so real labels are available
       if (navigator.mediaDevices.enumerateDevices) {
         try {
           const allDevices = await navigator.mediaDevices.enumerateDevices();
@@ -603,7 +643,7 @@ export default function CameraScanner({
       await track.applyConstraints({ advanced: [{ torch: next }] } as any);
       setTorchOn(next);
     } catch {
-      // Ignore if hardware rejects torch state
+      // ignore
     }
   }
 
@@ -615,14 +655,14 @@ export default function CameraScanner({
       await track.applyConstraints({ advanced: [{ zoom: clamped }] } as any);
       setZoomValue(clamped);
     } catch {
-      // Ignore if zoom constraint fails
+      // ignore
     }
   }
 
   function handleTapToRefocus() {
     const track = streamRef.current?.getVideoTracks()[0];
     setFocusPulse(true);
-    window.setTimeout(() => setFocusPulse(false), 600);
+    window.setTimeout(() => setFocusPulse(false), 500);
     if (!track) return;
     const caps = typeof track.getCapabilities === "function" ? (track.getCapabilities() as any) : null;
     if (Array.isArray(caps?.focusMode)) {
@@ -710,7 +750,7 @@ export default function CameraScanner({
         playErrorBeep();
         setLastScanned({
           barcode: "—",
-          name: "لم يتم العثور على باركود واضح في الصورة — قرّب الكاميرا وحاول بإضاءة أفضل",
+          name: "لم يتم العثور على باركود واضح في الصورة",
           status: "ERROR",
           time: new Date().toLocaleTimeString("ar-SA", { hour: "2-digit", minute: "2-digit" }),
         });
@@ -730,55 +770,138 @@ export default function CameraScanner({
 
   return (
     <div
-      className="fixed inset-0 z-[70] bg-ink/95 backdrop-blur-md flex flex-col justify-between p-2 sm:p-4 text-right overflow-hidden"
+      className="rounded-sm border border-graphite/25 bg-ink overflow-hidden shadow-sm text-right animate-fade-in"
       dir="rtl"
     >
-      <div className="bg-ink border-b border-white/10 p-3 rounded-t-sm flex items-center justify-between gap-2 shrink-0">
+      {/* Compact Header Strip */}
+      <div className="px-3 py-1.5 bg-ink border-b border-white/10 flex flex-wrap items-center justify-between gap-2 text-xs text-paper">
         <div className="flex items-center gap-2.5 min-w-0">
-          <Camera className="w-4 h-4 text-signal shrink-0" />
-          <div className="min-w-0">
-            <h3 className="font-bold text-sm text-paper truncate">الجرد المستمر بالكاميرا</h3>
-            <div className="text-[11px] text-white/65 truncate">
-              الموقع: <span className="text-signal font-semibold">{activeShelf}</span> · {assignedWarehouseName}
-            </div>
+          <div className="inline-flex items-center gap-1.5 font-bold text-paper shrink-0">
+            <Camera className="w-3.5 h-3.5 text-signal" />
+            <span>ماسح الكاميرا المدمج</span>
           </div>
+
+          {onToggleAutoSave && (
+            <label className="inline-flex items-center gap-1.5 text-[11px] bg-white/10 hover:bg-white/15 px-2 py-0.5 rounded-sm cursor-pointer select-none border border-white/15">
+              <input
+                type="checkbox"
+                checked={autoSave}
+                onChange={(e) => onToggleAutoSave(e.target.checked)}
+                className="accent-signal cursor-pointer"
+              />
+              <span>حفظ فوري (+1)</span>
+            </label>
+          )}
         </div>
 
-        <button
-          type="button"
-          onClick={onClose}
-          className="bg-white/10 hover:bg-warn text-paper font-semibold px-3 py-1.5 rounded-sm text-xs transition-colors cursor-pointer inline-flex items-center gap-1 shrink-0"
-        >
-          <X className="w-3.5 h-3.5" />
-          <span>إغلاق الكاميرا</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-1.5">
+          {cameraState === "SCANNING" && torchSupported && (
+            <button
+              type="button"
+              onClick={handleToggleTorch}
+              className={`px-2 py-1 rounded-sm text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer border transition-colors ${
+                torchOn
+                  ? "bg-signal text-paper border-signal"
+                  : "bg-white/10 text-white border-white/20 hover:bg-white/20"
+              }`}
+              title="تشغيل/إطفاء الفلاش"
+            >
+              <Flashlight className="w-3 h-3" />
+              <span className="hidden sm:inline">{torchOn ? "إطفاء" : "فلاش"}</span>
+            </button>
+          )}
+
+          {cameraState === "SCANNING" && zoomRange && (
+            <div className="hidden sm:flex items-center gap-0.5 bg-white/10 border border-white/20 rounded-sm px-1.5 py-0.5 text-[10px]">
+              <ZoomIn className="w-3 h-3 text-signal ml-0.5" />
+              {[1, 1.5, 2]
+                .filter((z) => z >= zoomRange.min && z <= zoomRange.max)
+                .map((z) => (
+                  <button
+                    key={z}
+                    type="button"
+                    onClick={() => void handleZoomChange(z)}
+                    className={`px-1.5 py-0.2 rounded-xs font-mono cursor-pointer ${
+                      Math.abs(zoomValue - z) < 0.15 ? "bg-signal text-paper font-bold" : "text-white/80 hover:bg-white/15"
+                    }`}
+                  >
+                    {z}x
+                  </button>
+                ))}
+            </div>
+          )}
+
+          <label className="bg-white/10 hover:bg-signal text-paper px-2 py-1 rounded-sm text-[11px] font-semibold inline-flex items-center gap-1 cursor-pointer border border-white/20 transition-colors">
+            <ImagePlus className="w-3 h-3" />
+            <span>{scanningPhoto ? "فحص..." : "من صورة"}</span>
+            <input
+              type="file"
+              accept="image/*"
+              capture="environment"
+              className="hidden"
+              onChange={handleScanFromPhotoFile}
+              disabled={scanningPhoto}
+            />
+          </label>
+
+          {cameras.length > 1 && (
+            <select
+              value={selectedCameraId}
+              onChange={(e) => {
+                const nextId = e.target.value;
+                setSelectedCameraId(nextId);
+                void startStream(nextId);
+              }}
+              className="bg-white/10 border border-white/20 text-white rounded-sm px-1.5 py-1 text-[11px] focus:outline-none cursor-pointer max-w-[125px]"
+              aria-label="اختيار الكاميرا"
+            >
+              {cameras.map((c) => (
+                <option key={c.id} value={c.id} className="bg-ink text-paper">
+                  {c.label}
+                </option>
+              ))}
+            </select>
+          )}
+
+          <button
+            type="button"
+            onClick={onClose}
+            className="bg-warn/80 hover:bg-warn text-paper font-semibold px-2 py-1 rounded-sm text-[11px] transition-colors cursor-pointer inline-flex items-center gap-1"
+          >
+            <X className="w-3 h-3" />
+            <span>إغلاق</span>
+          </button>
+        </div>
       </div>
 
-      <div className="flex-1 min-h-0 relative flex flex-col items-center justify-center my-2 bg-black rounded-sm overflow-hidden border border-white/10 min-h-[260px]">
+      {/* Compact Inline Viewfinder Box (Does NOT cover the whole screen) */}
+      <div className="relative h-44 sm:h-52 w-full bg-black overflow-hidden flex items-center justify-center">
         {cameraState === "INITIALIZING" && (
-          <div className="absolute inset-0 flex flex-col items-center justify-center bg-ink/85 text-paper z-10 space-y-3">
-            <div className="w-8 h-8 border-4 border-signal border-t-transparent rounded-full animate-spin" />
-            <p className="text-xs font-semibold">جارٍ فتح الكاميرا الخلفية...</p>
+          <div className="absolute inset-0 flex flex-col items-center justify-center bg-ink/85 text-paper z-10 space-y-2">
+            <div className="w-6 h-6 border-3 border-signal border-t-transparent rounded-full animate-spin" />
+            <p className="text-xs font-semibold">جارٍ تشغيل الكاميرا...</p>
           </div>
         )}
 
         {cameraState === "ERROR" && (
-          <div className="p-5 text-center text-paper max-w-sm space-y-3 z-10">
-            <AlertTriangle className="w-8 h-8 text-warn mx-auto" />
-            <h4 className="font-bold text-sm text-warn">تعذر تشغيل البث المباشر للكاميرا</h4>
-            <p className="text-xs text-white/80 leading-relaxed">{errorMessage}</p>
+          <div className="p-4 text-center text-paper max-w-md space-y-2 z-10">
+            <div className="flex items-center justify-center gap-1.5 text-warn font-bold text-xs">
+              <AlertTriangle className="w-4 h-4 shrink-0" />
+              <span>تعذر تشغيل البث المباشر للكاميرا</span>
+            </div>
+            <p className="text-[11px] text-white/80 leading-relaxed">{errorMessage}</p>
             <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
               <button
                 type="button"
                 onClick={() => void startStream(selectedCameraId || undefined)}
-                className="bg-white/15 hover:bg-white/25 text-paper font-semibold px-3.5 py-2 rounded-sm text-xs transition-colors cursor-pointer inline-flex items-center gap-1.5"
+                className="bg-white/15 hover:bg-white/25 text-paper font-semibold px-3 py-1 rounded-sm text-xs transition-colors cursor-pointer inline-flex items-center gap-1"
               >
-                <RefreshCw className="w-3.5 h-3.5" />
+                <RefreshCw className="w-3 h-3" />
                 <span>إعادة المحاولة</span>
               </button>
-              <label className="bg-signal hover:bg-white hover:text-ink text-paper font-semibold px-3.5 py-2 rounded-sm text-xs transition-colors cursor-pointer inline-flex items-center gap-1.5">
-                <ImagePlus className="w-3.5 h-3.5" />
-                <span>{scanningPhoto ? "جارٍ القراءة..." : "مسح من صورة"}</span>
+              <label className="bg-signal hover:bg-white hover:text-ink text-paper font-semibold px-3 py-1 rounded-sm text-xs transition-colors cursor-pointer inline-flex items-center gap-1">
+                <ImagePlus className="w-3 h-3" />
+                <span>{scanningPhoto ? "جارٍ القراءة..." : "قراءة من صورة"}</span>
                 <input
                   type="file"
                   accept="image/*"
@@ -788,13 +911,6 @@ export default function CameraScanner({
                   disabled={scanningPhoto}
                 />
               </label>
-              <button
-                type="button"
-                onClick={onClose}
-                className="bg-white/10 hover:bg-white/20 text-paper font-semibold px-3.5 py-2 rounded-sm text-xs transition-colors cursor-pointer"
-              >
-                إغلاق
-              </button>
             </div>
           </div>
         )}
@@ -805,167 +921,79 @@ export default function CameraScanner({
           muted
           autoPlay
           onClick={handleTapToRefocus}
-          className={`absolute inset-0 w-full h-full object-cover ${cameraState === "ERROR" ? "hidden" : "block"}`}
+          className={`w-full h-full object-cover cursor-pointer ${cameraState === "ERROR" ? "hidden" : "block"}`}
         />
 
+        {cameraState === "SCANNING" && (
+          <div className="absolute inset-0 pointer-events-none flex items-center justify-center">
+            <div
+              className={`w-[78%] max-w-xs h-24 sm:h-28 border-2 rounded-sm relative transition-transform duration-150 ${
+                focusPulse ? "scale-95 border-white" : "border-signal/85"
+              }`}
+            >
+              <div className="absolute top-0 right-0 w-4 h-4 border-t-3 border-r-3 border-signal -mt-1 -mr-1" />
+              <div className="absolute top-0 left-0 w-4 h-4 border-t-3 border-l-3 border-signal -mt-1 -ml-1" />
+              <div className="absolute bottom-0 right-0 w-4 h-4 border-b-3 border-r-3 border-signal -mb-1 -mr-1" />
+              <div className="absolute bottom-0 left-0 w-4 h-4 border-b-3 border-l-3 border-signal -mb-1 -ml-1" />
+              <div className="w-full h-0.5 bg-signal/90 absolute top-1/2 -translate-y-1/2" />
+            </div>
+          </div>
+        )}
+
+        {/* Compact Status Toast Overlay inside Viewfinder */}
         {lastScanned && (
           <div
-            className={`absolute top-3 left-3 right-3 p-3 rounded-sm shadow-2xl border backdrop-blur-md transition-opacity duration-200 z-20 ${
-              lastScanned.status === "SUCCESS"
+            className={`absolute top-2 left-2 right-2 px-2.5 py-1.5 rounded-sm shadow-lg border backdrop-blur-sm z-20 flex items-center justify-between gap-2 text-xs ${
+              lastScanned.status === "SUCCESS" || lastScanned.status === "FILLED"
                 ? "bg-good/95 text-white border-good"
                 : lastScanned.status === "OFFLINE_QUEUED"
                 ? "bg-signal/95 text-white border-signal"
                 : "bg-warn/95 text-white border-warn"
             }`}
           >
-            <div className="flex items-center justify-between gap-2 text-xs font-semibold">
-              <div className="flex items-center gap-2 min-w-0">
-                {lastScanned.status === "SUCCESS" ? (
-                  <CheckCircle2 className="w-4 h-4 shrink-0" />
-                ) : lastScanned.status === "OFFLINE_QUEUED" ? (
-                  <WifiOff className="w-4 h-4 shrink-0" />
-                ) : (
-                  <AlertTriangle className="w-4 h-4 shrink-0" />
-                )}
-                <div className="min-w-0">
-                  <div className="text-sm font-bold truncate">{lastScanned.name}</div>
-                  {lastScanned.barcode !== "—" && (
-                    <div className="font-mono text-[11px] opacity-90">الباركود: {lastScanned.barcode}</div>
-                  )}
-                </div>
-              </div>
-              <div className="text-left shrink-0">
-                <span className="bg-black/25 px-2 py-0.5 rounded-sm text-[10px] font-mono block tabular-nums">
-                  {lastScanned.time}
+            <div className="flex items-center gap-1.5 min-w-0">
+              {lastScanned.status === "SUCCESS" || lastScanned.status === "FILLED" ? (
+                <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+              ) : lastScanned.status === "OFFLINE_QUEUED" ? (
+                <WifiOff className="w-3.5 h-3.5 shrink-0" />
+              ) : (
+                <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+              )}
+              <span className="font-bold truncate">{lastScanned.name}</span>
+              {lastScanned.unitSummary && (
+                <span className="bg-black/20 px-1.5 py-0.2 rounded-xs font-mono text-[10px] shrink-0">
+                  {lastScanned.unitSummary}
                 </span>
-                {(lastScanned.status === "SUCCESS" || lastScanned.status === "OFFLINE_QUEUED") && (
-                  <span className="text-[11px] font-bold text-white block mt-0.5">
-                    {lastScanned.unitSummary}
-                    {lastScanned.status === "OFFLINE_QUEUED" ? " (محفوظ محلياً)" : ""}
-                  </span>
-                )}
-              </div>
-            </div>
-
-            {lastScanned.status === "UNKNOWN" && onUnknownBarcode && (
-              <div className="mt-2 pt-2 border-t border-white/25 flex items-center justify-between gap-2">
-                <span className="text-[11px] text-white/90">يمكنك تسجيل هذه المادة مع صورتها وسعرها الآن:</span>
-                <button
-                  type="button"
-                  onClick={() => onUnknownBarcode(lastScanned.barcode)}
-                  className="bg-ink hover:bg-white hover:text-ink text-paper px-3 py-1 rounded-sm text-xs font-bold inline-flex items-center gap-1 cursor-pointer shrink-0 transition-colors"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>إضافة مادة غير موجودة</span>
-                </button>
-              </div>
-            )}
-          </div>
-        )}
-
-        {cameraState === "SCANNING" && (
-          <div className="absolute inset-0 pointer-events-none flex flex-col items-center justify-center">
-            <div
-              className={`w-[82%] max-w-sm h-40 border-2 rounded-sm relative transition-transform duration-200 ${
-                focusPulse ? "scale-95 border-white" : "border-signal/85"
-              }`}
-            >
-              <div className="absolute top-0 right-0 w-5 h-5 border-t-4 border-r-4 border-signal -mt-1 -mr-1" />
-              <div className="absolute top-0 left-0 w-5 h-5 border-t-4 border-l-4 border-signal -mt-1 -ml-1" />
-              <div className="absolute bottom-0 right-0 w-5 h-5 border-b-4 border-r-4 border-signal -mb-1 -mr-1" />
-              <div className="absolute bottom-0 left-0 w-5 h-5 border-b-4 border-l-4 border-signal -mb-1 -ml-1" />
-              <div className="w-full h-0.5 bg-signal/90 absolute top-1/2 -translate-y-1/2" />
-            </div>
-            <span className="mt-2 text-[11px] text-white/80 bg-black/50 px-2.5 py-0.5 rounded-sm">
-              وجّه الباركود داخل الإطار (انقر الشاشة لإعادة التركيز)
-            </span>
-          </div>
-        )}
-
-        {/* Quick Camera Controls Overlay: Torch & Zoom */}
-        {cameraState === "SCANNING" && (torchSupported || zoomRange) && (
-          <div className="absolute bottom-3 left-3 right-3 flex items-center justify-between gap-2 z-20">
-            <div>
-              {torchSupported && (
-                <button
-                  type="button"
-                  onClick={handleToggleTorch}
-                  className={`px-3 py-1.5 rounded-sm text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer border transition-colors ${
-                    torchOn
-                      ? "bg-signal text-paper border-signal"
-                      : "bg-black/65 text-white border-white/25 hover:bg-black/80"
-                  }`}
-                >
-                  <Flashlight className="w-3.5 h-3.5" />
-                  <span>{torchOn ? "إطفاء الفلاش" : "تشغيل الفلاش"}</span>
-                </button>
               )}
             </div>
 
-            {zoomRange && (
-              <div className="flex items-center gap-1 bg-black/65 border border-white/25 rounded-sm px-2 py-1 text-[11px] text-white">
-                <ZoomIn className="w-3.5 h-3.5 text-signal" />
-                {[1, 1.5, 2]
-                  .filter((z) => z >= zoomRange.min && z <= zoomRange.max)
-                  .map((z) => (
-                    <button
-                      key={z}
-                      type="button"
-                      onClick={() => void handleZoomChange(z)}
-                      className={`px-2 py-0.5 rounded-xs font-mono cursor-pointer transition-colors ${
-                        Math.abs(zoomValue - z) < 0.15
-                          ? "bg-signal text-paper font-bold"
-                          : "hover:bg-white/15 text-white/85"
-                      }`}
-                    >
-                      {z}x
-                    </button>
-                  ))}
-              </div>
-            )}
+            <div className="flex items-center gap-1.5 shrink-0">
+              {lastScanned.status === "UNKNOWN" && onUnknownBarcode && (
+                <button
+                  type="button"
+                  onClick={() => onUnknownBarcode(lastScanned.barcode)}
+                  className="bg-ink hover:bg-white hover:text-ink text-paper px-2 py-0.5 rounded-xs text-[11px] font-bold inline-flex items-center gap-1 cursor-pointer"
+                >
+                  <Plus className="w-3 h-3" />
+                  <span>إضافة المادة</span>
+                </button>
+              )}
+              <span className="font-mono text-[10px] bg-black/25 px-1.5 py-0.5 rounded-xs tabular-nums">
+                {lastScanned.time}
+              </span>
+            </div>
           </div>
         )}
       </div>
 
-      <div className="bg-ink border-t border-white/10 p-3 rounded-b-sm flex flex-wrap items-center justify-between gap-2 shrink-0">
-        <div className="flex items-center gap-2 flex-wrap">
-          <label className="bg-white/10 hover:bg-signal text-paper px-3 py-1.5 rounded-sm text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer border border-white/20 transition-colors">
-            <ImagePlus className="w-3.5 h-3.5" />
-            <span>{scanningPhoto ? "جارٍ الفحص..." : "قراءة من صورة"}</span>
-            <input
-              type="file"
-              accept="image/*"
-              capture="environment"
-              className="hidden"
-              onChange={handleScanFromPhotoFile}
-              disabled={scanningPhoto}
-            />
-          </label>
-          <span className="text-[11px] text-white/70 hidden sm:inline">
-            يدعم باركود القطعة والتعبئة مع الفلاش والتقريب والحفظ دون إنترنت.
-          </span>
-        </div>
-
-        {cameras.length > 1 && (
-          <div className="flex items-center gap-1.5 text-xs text-white">
-            <span>الكاميرا:</span>
-            <select
-              value={selectedCameraId}
-              onChange={(e) => {
-                const nextId = e.target.value;
-                setSelectedCameraId(nextId);
-                void startStream(nextId);
-              }}
-              className="bg-white/10 border border-white/20 text-white rounded-sm px-2 py-1 text-xs focus:outline-none cursor-pointer max-w-[180px]"
-            >
-              {cameras.map((c) => (
-                <option key={c.id} value={c.id} className="bg-ink text-paper">
-                  {c.label}
-                </option>
-              ))}
-            </select>
-          </div>
-        )}
+      {/* Compact Guidance Footer */}
+      <div className="px-3 py-1 bg-ink/95 border-t border-white/10 flex flex-wrap items-center justify-between gap-2 text-[11px] text-white/75">
+        <span>
+          {autoSave
+            ? "وضع الحفظ الفوري: كل مسح يُسجل +1 مباشرة بوحدة الباركود."
+            : "وجّه الباركود داخل الإطار — يتم تعبئة المادة والوحدة والتركيز على الكمية (تقبل مثل 6*24)."}
+        </span>
+        <span className="text-white/50 hidden sm:inline">انقر الفيديو لإعادة التركيز</span>
       </div>
     </div>
   );
