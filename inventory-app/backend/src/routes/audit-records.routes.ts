@@ -3,6 +3,7 @@ import { z } from "zod";
 import { v4 as uuidv4 } from "uuid";
 import { prisma } from "../prisma";
 import { requireAuth } from "../middleware/auth";
+import { computeVariance } from "../utils/variance";
 
 const router = Router();
 router.use(requireAuth);
@@ -261,6 +262,167 @@ router.get("/task/:taskId/recent", async (req, res) => {
     totalCount: overallAgg._count._all,
     totalQtyInUnit: Number(overallAgg._sum.qtyInUnit ?? 0),
     totalQtyInBaseUnits: Number(overallAgg._sum.qtyInBaseUnits ?? 0),
+  });
+});
+
+// Live task summary for counter: progress %, consolidated per-item totals,
+// recount-flagged items, and remaining unscanned items in task scope (blindCount-safe).
+router.get("/task/:taskId/summary", async (req, res) => {
+  const companyId = req.auth!.companyId;
+  const task = await prisma.auditTask.findFirst({
+    where: { id: req.params.taskId, companyId },
+  });
+  if (!task) {
+    return res.status(404).json({ error: "مهمة الجرد غير موجودة" });
+  }
+
+  const hideSystemQty = task.blindCount && req.auth?.role === "EMPLOYEE";
+
+  const scopeWhere: any = {
+    companyId,
+    OR: [{ warehouseId: task.warehouseId }, { warehouseId: null }],
+  };
+  if (task.scopeType === "CATEGORY" && task.scopeValue) {
+    scopeWhere.category = task.scopeValue;
+  } else if (task.scopeType === "SUPPLIER" && task.scopeValue) {
+    scopeWhere.supplier = task.scopeValue;
+  } else if (task.scopeType === "ITEM_LIST" && task.scopeValue) {
+    const ids = task.scopeValue.split(",").map((s) => s.trim()).filter(Boolean);
+    if (ids.length > 0) scopeWhere.id = { in: ids };
+  }
+
+  const [scopedItems, records] = await Promise.all([
+    prisma.item.findMany({
+      where: scopeWhere,
+      include: { units: true },
+      orderBy: [{ name: "asc" }],
+    }),
+    prisma.auditRecord.findMany({
+      where: { taskId: task.id },
+      include: { item: { include: { units: true } } },
+      orderBy: [{ deviceTimestamp: "desc" }],
+    }),
+  ]);
+
+  const groups = new Map<
+    string,
+    {
+      itemId: string | null;
+      item: any | null;
+      barcode: string;
+      totalQtyInBaseUnits: number;
+      damagedQty: number;
+      scanCount: number;
+      locationsMap: Map<string, number>;
+      lastScanAt: Date | null;
+    }
+  >();
+
+  for (const r of records) {
+    const key = r.itemId ?? `barcode:${r.barcodeScanned}`;
+    let g = groups.get(key);
+    if (!g) {
+      g = {
+        itemId: r.itemId ?? null,
+        item: r.item ?? null,
+        barcode: r.barcodeScanned,
+        totalQtyInBaseUnits: 0,
+        damagedQty: 0,
+        scanCount: 0,
+        locationsMap: new Map<string, number>(),
+        lastScanAt: null,
+      };
+      groups.set(key, g);
+    }
+    if (!g.item && r.item) g.item = r.item;
+    const baseQty = Number(r.qtyInBaseUnits) || 0;
+    g.totalQtyInBaseUnits += baseQty;
+    if (r.condition === "DAMAGED") g.damagedQty += baseQty;
+    g.scanCount += 1;
+    const loc = r.locationLabel || "رف 1";
+    g.locationsMap.set(loc, (g.locationsMap.get(loc) || 0) + baseQty);
+    const ts = r.deviceTimestamp ? new Date(r.deviceTimestamp) : null;
+    if (ts && (!g.lastScanAt || ts > g.lastScanAt)) g.lastScanAt = ts;
+  }
+
+  const consolidated = Array.from(groups.values()).map((g) => {
+    const it = g.item;
+    const variance = it
+      ? computeVariance(
+          Number(it.systemQty) || 0,
+          g.totalQtyInBaseUnits,
+          it.recountTolerancePct ? Number(it.recountTolerancePct) : null,
+          task.generalRecountTolerancePct ? Number(task.generalRecountTolerancePct) : null
+        )
+      : {
+          systemQty: 0,
+          countedQty: g.totalQtyInBaseUnits,
+          varianceQty: g.totalQtyInBaseUnits,
+          variancePct: 100,
+          flaggedForRecount: true,
+        };
+
+    return {
+      itemId: g.itemId,
+      barcode: it?.barcode || g.barcode,
+      itemCode: it?.itemCode ?? null,
+      name: it?.name ?? "(صنف غير مسجل)",
+      category: it?.category ?? null,
+      units: it?.units ?? [],
+      totalQtyInBaseUnits: g.totalQtyInBaseUnits,
+      damagedQty: g.damagedQty,
+      scanCount: g.scanCount,
+      locationsBreakdown: Array.from(g.locationsMap.entries()).map(([location, qty]) => ({
+        location,
+        qty,
+      })),
+      flaggedForRecount: variance.flaggedForRecount,
+      ...(hideSystemQty
+        ? {}
+        : {
+            systemQty: variance.systemQty,
+            varianceQty: variance.varianceQty,
+            variancePct: variance.variancePct,
+          }),
+      lastScanAt: g.lastScanAt ? g.lastScanAt.toISOString() : null,
+    };
+  });
+
+  const scannedScopedIdSet = new Set(
+    records.map((r) => r.itemId).filter((id): id is string => Boolean(id))
+  );
+
+  const unscannedItems = scopedItems
+    .filter((it) => !scannedScopedIdSet.has(it.id))
+    .map((it) => ({
+      id: it.id,
+      barcode: it.barcode,
+      itemCode: it.itemCode ?? null,
+      name: it.name,
+      category: it.category ?? null,
+      supplier: it.supplier ?? null,
+      units: it.units ?? [],
+      ...(hideSystemQty ? {} : { systemQty: Number(it.systemQty) || 0 }),
+    }));
+
+  const totalScopedItems = scopedItems.length;
+  const countedScopedItems = totalScopedItems - unscannedItems.length;
+  const progressPct =
+    totalScopedItems > 0 ? Math.min(100, Math.round((countedScopedItems / totalScopedItems) * 100)) : 0;
+
+  const recountItems = consolidated.filter((c) => c.flaggedForRecount);
+
+  res.json({
+    taskId: task.id,
+    blindCount: task.blindCount,
+    totalRecordsCount: records.length,
+    totalScopedItems,
+    countedScopedItems,
+    unscannedCount: unscannedItems.length,
+    progressPct,
+    consolidated,
+    recountItems,
+    unscannedItems,
   });
 });
 

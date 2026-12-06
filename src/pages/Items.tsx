@@ -1,7 +1,8 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
-import { AlertTriangle, Database, Download, Lock, Pencil, Plus, Search, Trash2, Upload, X } from "lucide-react";
+import { AlertTriangle, Database, Download, Lock, Pencil, Plus, Printer, Search, Trash2, Upload, X } from "lucide-react";
 import { api } from "../lib/api";
 import { useAuth } from "../context/AuthContext";
+import BarcodePrintModal, { BarcodeLabelItem } from "../components/BarcodePrintModal";
 
 const PAGE_SIZE = 100;
 
@@ -26,6 +27,8 @@ export default function Items() {
   const [deletingItem, setDeletingItem] = useState(false);
   const [showClearConfirm, setShowClearConfirm] = useState(false);
   const [clearingAll, setClearingAll] = useState(false);
+  const [exportingCsv, setExportingCsv] = useState(false);
+  const [printLabels, setPrintLabels] = useState<{ title: string; labels: BarcodeLabelItem[] } | null>(null);
   const fileRef = useRef<HTMLInputElement>(null);
 
   async function load() {
@@ -162,6 +165,35 @@ export default function Items() {
     }
   }
 
+  async function handleExportItemsCsv() {
+    setExportingCsv(true);
+    setImportResult(null);
+    try {
+      await api.exportItemsCsv();
+    } catch (err: any) {
+      setImportResult({
+        type: "error",
+        text: err?.message || "تعذر تصدير ملف الأصناف.",
+      });
+    } finally {
+      setExportingCsv(false);
+    }
+  }
+
+  function openBatchBarcodePrint() {
+    const batch = filteredItems.slice(0, 60);
+    if (batch.length === 0) return;
+    setPrintLabels({
+      title: `طباعة ملصقات الباركود (${batch.length} صنف)`,
+      labels: batch.map((it) => ({
+        code: it.barcode,
+        title: it.name,
+        subtitle: it.itemCode ? `رمز: ${it.itemCode}` : it.category || undefined,
+        price: it.price,
+      })),
+    });
+  }
+
   return (
     <div className="flex flex-col space-y-4">
       {/* Header & Action Controls Bar */}
@@ -245,14 +277,38 @@ export default function Items() {
               </button>
 
               {items.length > 0 && (
-                <button
-                  type="button"
-                  onClick={() => setShowClearConfirm(true)}
-                  className="bg-warn/10 text-warn border border-warn/25 hover:bg-warn hover:text-paper px-4 py-2 rounded-sm text-xs sm:text-sm transition-colors font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
-                >
-                  <Trash2 className="w-4 h-4" />
-                  <span>حذف جميع الأصناف</span>
-                </button>
+                <>
+                  <button
+                    type="button"
+                    onClick={handleExportItemsCsv}
+                    disabled={exportingCsv}
+                    className="border border-graphite/25 bg-white px-3.5 py-2 rounded-sm text-xs sm:text-sm hover:border-signal transition-colors font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer disabled:opacity-50"
+                  >
+                    <Download className="w-4 h-4 text-graphite/70" />
+                    <span>{exportingCsv ? "جارٍ التصدير..." : "تصدير CSV"}</span>
+                  </button>
+
+                  {filteredItems.length > 0 && (
+                    <button
+                      type="button"
+                      onClick={openBatchBarcodePrint}
+                      className="border border-graphite/25 bg-white px-3.5 py-2 rounded-sm text-xs sm:text-sm hover:border-signal transition-colors font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                      title="طباعة ملصقات باركود للأصناف الظاهرة (حتى 60 ملصق)"
+                    >
+                      <Printer className="w-4 h-4 text-graphite/70" />
+                      <span>طباعة باركود</span>
+                    </button>
+                  )}
+
+                  <button
+                    type="button"
+                    onClick={() => setShowClearConfirm(true)}
+                    className="bg-warn/10 text-warn border border-warn/25 hover:bg-warn hover:text-paper px-4 py-2 rounded-sm text-xs sm:text-sm transition-colors font-semibold inline-flex items-center gap-1.5 whitespace-nowrap cursor-pointer"
+                  >
+                    <Trash2 className="w-4 h-4" />
+                    <span>حذف جميع الأصناف</span>
+                  </button>
+                </>
               )}
             </>
           ) : (
@@ -413,6 +469,27 @@ export default function Items() {
                         <div className="inline-flex items-center justify-center gap-2">
                           <button
                             type="button"
+                            onClick={() =>
+                              setPrintLabels({
+                                title: `ملصق باركود: ${it.name}`,
+                                labels: [
+                                  {
+                                    code: it.barcode,
+                                    title: it.name,
+                                    subtitle: it.itemCode ? `رمز: ${it.itemCode}` : it.category || undefined,
+                                    price: it.price,
+                                  },
+                                ],
+                              })
+                            }
+                            className="text-graphite/70 hover:text-ink text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
+                            title="طباعة باركود الصنف"
+                          >
+                            <Printer className="w-3.5 h-3.5" />
+                          </button>
+                          <span className="text-graphite/20">|</span>
+                          <button
+                            type="button"
                             onClick={() => setEditingItem(it)}
                             className="text-signal hover:underline text-xs font-semibold inline-flex items-center gap-1 cursor-pointer"
                           >
@@ -567,6 +644,13 @@ export default function Items() {
             </div>
           </div>
         </div>
+      )}
+      {printLabels && (
+        <BarcodePrintModal
+          title={printLabels.title}
+          labels={printLabels.labels}
+          onClose={() => setPrintLabels(null)}
+        />
       )}
     </div>
   );

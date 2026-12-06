@@ -94,6 +94,61 @@ router.post("/", requireRole("ADMIN"), async (req, res) => {
   }
 });
 
+async function attachTaskProgress(companyId: string, tasks: any[]) {
+  if (tasks.length === 0) return [];
+  const taskIds = tasks.map((t) => t.id);
+
+  const [recordCounts, distinctItemRows] = await Promise.all([
+    prisma.auditRecord.groupBy({
+      by: ["taskId"],
+      where: { taskId: { in: taskIds } },
+      _count: { _all: true },
+    }),
+    prisma.auditRecord.findMany({
+      where: { taskId: { in: taskIds }, itemId: { not: null } },
+      distinct: ["taskId", "itemId"],
+      select: { taskId: true, itemId: true },
+    }),
+  ]);
+
+  const countByTask = new Map<string, number>();
+  for (const rc of recordCounts) countByTask.set(rc.taskId, rc._count._all);
+
+  const distinctByTask = new Map<string, number>();
+  for (const dr of distinctItemRows) {
+    distinctByTask.set(dr.taskId, (distinctByTask.get(dr.taskId) || 0) + 1);
+  }
+
+  return Promise.all(
+    tasks.map(async (t) => {
+      const scopeWhere: any = {
+        companyId,
+        OR: [{ warehouseId: t.warehouseId }, { warehouseId: null }],
+      };
+      if (t.scopeType === "CATEGORY" && t.scopeValue) {
+        scopeWhere.category = t.scopeValue;
+      } else if (t.scopeType === "SUPPLIER" && t.scopeValue) {
+        scopeWhere.supplier = t.scopeValue;
+      } else if (t.scopeType === "ITEM_LIST" && t.scopeValue) {
+        const ids = String(t.scopeValue).split(",").map((s) => s.trim()).filter(Boolean);
+        if (ids.length > 0) scopeWhere.id = { in: ids };
+      }
+      const scopedItemsCount = await prisma.item.count({ where: scopeWhere });
+      const countedItemsCount = distinctByTask.get(t.id) || 0;
+      const recordsCount = countByTask.get(t.id) || 0;
+      const progressPct =
+        scopedItemsCount > 0 ? Math.min(100, Math.round((countedItemsCount / scopedItemsCount) * 100)) : 0;
+      return {
+        ...t,
+        recordsCount,
+        countedItemsCount,
+        scopedItemsCount,
+        progressPct,
+      };
+    })
+  );
+}
+
 // Admin: list every audit task in the company (for the dashboard).
 router.get("/", requireRole("ADMIN"), async (req, res) => {
   const tasks = await prisma.auditTask.findMany({
@@ -101,7 +156,7 @@ router.get("/", requireRole("ADMIN"), async (req, res) => {
     include: { warehouse: true, assignees: { include: { user: { select: { name: true } } } } },
     orderBy: { startTime: "desc" },
   });
-  res.json(tasks);
+  res.json(await attachTaskProgress(req.auth!.companyId, tasks));
 });
 
 // Employee: list tasks assigned to me.
@@ -114,7 +169,7 @@ router.get("/mine", async (req, res) => {
     include: { warehouse: { include: { locations: true } } },
     orderBy: { startTime: "desc" },
   });
-  res.json(tasks);
+  res.json(await attachTaskProgress(req.auth!.companyId, tasks));
 });
 
 router.get("/:id", async (req, res) => {

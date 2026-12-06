@@ -139,9 +139,35 @@ export const api = {
 
   listWarehouses: () => request("/warehouses"),
   createWarehouse: (payload: object) => request("/warehouses", { method: "POST", body: JSON.stringify(payload) }),
+  updateWarehouse: (id: string, payload: object) =>
+    request(`/warehouses/${encodeURIComponent(id)}`, { method: "PATCH", body: JSON.stringify(payload) }),
+  deleteWarehouse: (id: string) =>
+    request(`/warehouses/${encodeURIComponent(id)}`, { method: "DELETE" }),
 
   listItems: () => request("/items"),
   countItems: () => request("/items/count") as Promise<{ count: number }>,
+  exportItemsCsv: async () => {
+    const token = getToken();
+    const res = await fetch(`${API_BASE_URL}/items/export`, {
+      headers: token ? { Authorization: `Bearer ${token}` } : {},
+    });
+    if (!res.ok) {
+      const body = await res.json().catch(() => ({}));
+      if (res.status === 401) {
+        handleUnauthorizedResponse("/items/export");
+      }
+      throw new Error(formatApiError(res.status, body));
+    }
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = "items-catalog.csv";
+    document.body.appendChild(link);
+    link.click();
+    document.body.removeChild(link);
+    URL.revokeObjectURL(url);
+  },
   createItem: (payload: object) => request("/items", { method: "POST", body: JSON.stringify(payload) }),
   updateItem: (id: string, payload: object) => request(`/items/${id}`, { method: "PATCH", body: JSON.stringify(payload) }),
   deleteItem: (id: string) => request(`/items/${id}`, { method: "DELETE" }),
@@ -195,6 +221,7 @@ export const api = {
     if (params.location && params.location.trim()) search.set("location", params.location.trim());
     return request(`/audit-records/task/${taskId}/recent?${search.toString()}`);
   },
+  getTaskSummary: (taskId: string) => request(`/audit-records/task/${encodeURIComponent(taskId)}/summary`),
   reportPendingItem: (payload: object) => request("/audit-records/pending-items", { method: "POST", body: JSON.stringify(payload) }),
 
   listPendingItems: () => request("/pending-items"),
@@ -234,7 +261,13 @@ export const api = {
     const qs = search.toString();
     return request(`/audit-reports${qs ? `?${qs}` : ""}`);
   },
+  getDashboardAnalytics: () => request("/dashboard-analytics"),
   getAuditReport: (taskId: string) => request(`/audit-reports/${encodeURIComponent(taskId)}`),
+  requestTaskRecount: (taskId: string, note?: string) =>
+    request(`/audit-reports/${encodeURIComponent(taskId)}/request-recount`, {
+      method: "POST",
+      body: JSON.stringify({ note: note || "" }),
+    }),
   settleAuditReport: (taskId: string, zeroUnscanned = false) =>
     request(`/audit-reports/${encodeURIComponent(taskId)}/settle`, {
       method: "POST",

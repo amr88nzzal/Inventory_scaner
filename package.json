@@ -27,6 +27,7 @@
     "firebase-admin": "^14.4.0",
     "html5-qrcode": "^2.3.8",
     "iconv-lite": "^0.7.3",
+    "jsbarcode": "^3.12.3",
     "jsonwebtoken": "^9.0.3",
     "lucide-react": "^0.546.0",
     "motion": "^12.23.24",

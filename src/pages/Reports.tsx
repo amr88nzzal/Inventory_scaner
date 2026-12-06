@@ -68,6 +68,9 @@ export default function Reports() {
 
   const [downloadingKey, setDownloadingKey] = useState<string | null>(null);
   const [approvingTask, setApprovingTask] = useState(false);
+  const [showRecountModal, setShowRecountModal] = useState(false);
+  const [recountNote, setRecountNote] = useState("");
+  const [requestingRecount, setRequestingRecount] = useState(false);
   const [showSettleModal, setShowSettleModal] = useState(false);
   const [zeroUnscannedOnSettle, setZeroUnscannedOnSettle] = useState(false);
   const [settlingTask, setSettlingTask] = useState(false);
@@ -290,6 +293,27 @@ export default function Reports() {
       setDetailError(err?.message || "تعذر تنفيذ تسوية الأرصدة.");
     } finally {
       setSettlingTask(false);
+    }
+  }
+
+  async function handleConfirmRequestRecount(e: React.FormEvent) {
+    e.preventDefault();
+    if (!selectedTask) return;
+    setRequestingRecount(true);
+    setDetailError(null);
+    setActionSuccess(null);
+    try {
+      const res = await api.requestTaskRecount(selectedTask.id, recountNote);
+      setShowRecountModal(false);
+      setRecountNote("");
+      setActionSuccess(
+        `تم إرسال طلب إعادة العد للموظفين المعينين (${formatNumber(res.flaggedCount)} صنف يتجاوز الحد المسموح).`
+      );
+      await Promise.all([loadReports(true), loadDetail(selectedTask.id)]);
+    } catch (err: any) {
+      setDetailError(err?.message || "تعذر إرسال طلب إعادة العد.");
+    } finally {
+      setRequestingRecount(false);
     }
   }
 
@@ -696,6 +720,19 @@ export default function Reports() {
                       <span>{approvingTask ? "جارٍ الاعتماد..." : "اعتماد الجرد"}</span>
                     </button>
                   )}
+
+                  {!selectedTask.settledAt &&
+                    selectedTask.status !== "NEEDS_RECOUNT" &&
+                    totals.flaggedCount > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setShowRecountModal(true)}
+                        className="border border-warn/40 bg-warn/10 text-warn hover:bg-warn hover:text-white transition-colors px-3.5 py-2 rounded-sm text-xs font-semibold inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <AlertTriangle className="w-3.5 h-3.5" />
+                        <span>طلب إعادة عد ({formatNumber(totals.flaggedCount)})</span>
+                      </button>
+                    )}
 
                   {isAdmin &&
                     !selectedTask.settledAt &&
@@ -1318,6 +1355,63 @@ export default function Reports() {
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {showRecountModal && selectedTask && totals && (
+        <div className="fixed inset-0 bg-ink/75 backdrop-blur-xs z-[100] flex items-center justify-center p-4 animate-fade-in" dir="rtl">
+          <form
+            onSubmit={handleConfirmRequestRecount}
+            className="bg-white rounded-sm border border-graphite/20 shadow-2xl max-w-md w-full p-5 space-y-4"
+          >
+            <div className="flex items-center justify-between border-b border-graphite/10 pb-3">
+              <div className="flex items-center gap-2 text-warn">
+                <AlertTriangle className="w-5 h-5" />
+                <h3 className="font-display font-bold text-base text-ink">إرسال طلب إعادة عد للموظفين</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowRecountModal(false)}
+                disabled={requestingRecount}
+                className="text-graphite/50 hover:text-ink cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <p className="text-xs text-graphite/75 leading-relaxed">
+              سيتم تحويل حالة المهمة <span className="font-mono font-bold text-ink">{selectedTask.taskNumber}</span> إلى{" "}
+              <strong className="text-warn">تحتاج إعادة عد</strong>، وسيظهر تبويب خاص للموظف بالأصناف المتجاوزة للحد ({formatNumber(totals.flaggedCount)} صنف) لمراجعتها.
+            </p>
+
+            <div>
+              <label className="block text-xs font-semibold text-graphite/75 mb-1">ملاحظة أو توجيه للموظف (اختياري)</label>
+              <textarea
+                value={recountNote}
+                onChange={(e) => setRecountNote(e.target.value)}
+                placeholder="مثال: يرجى إعادة التحقق من الرفوف العلوية لأصناف المشروبات..."
+                className="w-full border border-graphite/25 rounded-sm p-2.5 text-xs h-20 focus:border-signal focus:outline-none"
+              />
+            </div>
+
+            <div className="flex items-center justify-end gap-2 pt-2 border-t border-graphite/10">
+              <button
+                type="button"
+                onClick={() => setShowRecountModal(false)}
+                disabled={requestingRecount}
+                className="px-4 py-2 text-xs font-semibold border border-graphite/25 rounded-sm hover:bg-graphite/5 cursor-pointer"
+              >
+                إلغاء
+              </button>
+              <button
+                type="submit"
+                disabled={requestingRecount}
+                className="bg-warn hover:bg-ink text-paper px-5 py-2 rounded-sm text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50"
+              >
+                {requestingRecount ? "جارٍ الإرسال..." : "تأكيد وإرسال الطلب"}
+              </button>
+            </div>
+          </form>
         </div>
       )}
 

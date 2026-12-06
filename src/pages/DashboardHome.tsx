@@ -7,6 +7,26 @@ import { useAuth } from "../context/AuthContext";
 export default function DashboardHome() {
   const { user } = useAuth();
   const [stats, setStats] = useState({ items: 0, warehouses: 0, employees: 0, pending: 0, tasksNeedingRecount: 0 });
+  const [analytics, setAnalytics] = useState<{
+    totalInventoryValue: number;
+    pricedItemsCount: number;
+    totalItemsCount: number;
+    accuracyPct: number | null;
+    auditedItemsCount: number;
+    matchedItemsCount: number;
+    totalVarianceValue: number;
+    topVariances: Array<{
+      taskId: string;
+      taskNumber: string;
+      warehouseName: string;
+      barcode: string;
+      name: string;
+      systemQty: number;
+      countedQty: number;
+      varianceQty: number;
+      varianceValue: number | null;
+    }>;
+  } | null>(null);
   const [tasks, setTasks] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
 
@@ -18,12 +38,13 @@ export default function DashboardHome() {
     (async () => {
       setLoading(true);
       try {
-        const [itemsCountRes, warehousesRes, usersRes, pendingRes, taskListRes] = await Promise.all([
+        const [itemsCountRes, warehousesRes, usersRes, pendingRes, taskListRes, analyticsRes] = await Promise.all([
           api.countItems().catch(() => ({ count: 0 })),
           api.listWarehouses().catch(() => []),
           api.listUsers().catch(() => []),
           api.listPendingItems().catch(() => []),
           api.listTasks().catch(() => []),
+          api.getDashboardAnalytics().catch(() => null),
         ]);
 
         const itemsCount = typeof itemsCountRes?.count === "number" ? itemsCountRes.count : 0;
@@ -33,6 +54,9 @@ export default function DashboardHome() {
         const taskList = Array.isArray(taskListRes) ? taskListRes : [];
 
         setTasks(taskList);
+        if (analyticsRes && typeof analyticsRes === "object") {
+          setAnalytics(analyticsRes);
+        }
         setStats({
           items: itemsCount,
           warehouses: warehouses.length,
@@ -59,7 +83,7 @@ export default function DashboardHome() {
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
         <div>
           <h1 className="font-display text-2xl font-bold text-ink">لوحة القيادة</h1>
-          <p className="text-xs text-graphite/65 mt-1">نظرة عامة على الأصناف والمستودعات وحالة مهام الجرد</p>
+          <p className="text-xs text-graphite/65 mt-1">نظرة عامة على الأصناف والمستودعات ودقة الجرد ومهام التنفيذ</p>
         </div>
         <Link
           to="/tasks"
@@ -94,6 +118,120 @@ export default function DashboardHome() {
             ))}
       </div>
 
+      {/* Audit Accuracy & Valuation Analytics Row */}
+      {!loading && analytics && (
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+          <div className="border border-graphite/15 rounded-sm bg-white p-4">
+            <div className="text-xs text-graphite/65 font-medium">دقة الجرد العامة</div>
+            <div
+              className={`font-mono text-3xl font-semibold tabular-nums mt-1 ${
+                analytics.accuracyPct === null
+                  ? "text-graphite/40"
+                  : analytics.accuracyPct >= 95
+                  ? "text-good"
+                  : analytics.accuracyPct >= 85
+                  ? "text-signal"
+                  : "text-warn"
+              }`}
+            >
+              {analytics.accuracyPct !== null ? `${analytics.accuracyPct}%` : "—"}
+            </div>
+            <div className="text-xs text-graphite/60 mt-1.5 font-mono tabular-nums">
+              {analytics.auditedItemsCount > 0
+                ? `${analytics.matchedItemsCount.toLocaleString("en-US")} مطابق من أصل ${analytics.auditedItemsCount.toLocaleString("en-US")} صنف مجرود`
+                : "لا توجد قراءات جرد محتسبة بعد"}
+            </div>
+          </div>
+
+          <div className="border border-graphite/15 rounded-sm bg-white p-4">
+            <div className="text-xs text-graphite/65 font-medium">القيمة الدفترية للمخزون</div>
+            <div className="font-mono text-3xl font-semibold tabular-nums text-ink mt-1">
+              {analytics.totalInventoryValue.toLocaleString("en-US", { maximumFractionDigits: 2 })}
+            </div>
+            <div className="text-xs text-graphite/60 mt-1.5 font-mono tabular-nums">
+              أصناف مسعّرة: {analytics.pricedItemsCount.toLocaleString("en-US")} / {analytics.totalItemsCount.toLocaleString("en-US")}
+            </div>
+          </div>
+
+          <div className="border border-graphite/15 rounded-sm bg-white p-4">
+            <div className="text-xs text-graphite/65 font-medium">صافي قيمة فروقات الجرد</div>
+            <div
+              className={`font-mono text-3xl font-semibold tabular-nums mt-1 ${
+                analytics.totalVarianceValue === 0
+                  ? "text-good"
+                  : analytics.totalVarianceValue < 0
+                  ? "text-warn"
+                  : "text-signal"
+              }`}
+            >
+              {analytics.totalVarianceValue > 0
+                ? `+${analytics.totalVarianceValue.toLocaleString("en-US", { maximumFractionDigits: 2 })}`
+                : analytics.totalVarianceValue.toLocaleString("en-US", { maximumFractionDigits: 2 })}
+            </div>
+            <div className="text-xs text-graphite/60 mt-1.5">
+              إجمالي الأثر المالي للفروقات المسجلة
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Top Variances Table (if any) */}
+      {!loading && analytics && analytics.topVariances.length > 0 && (
+        <div>
+          <div className="flex items-center justify-between mb-4">
+            <h2 className="font-display text-lg font-bold text-ink">أبرز فروقات الجرد المسجلة</h2>
+            <Link to="/reports" className="text-xs text-signal hover:underline font-semibold inline-flex items-center gap-1">
+              <span>التفاصيل في التقارير</span>
+              <ArrowLeft className="w-3.5 h-3.5" />
+            </Link>
+          </div>
+
+          <div className="border border-graphite/15 rounded-sm bg-white overflow-x-auto">
+            <table className="w-full text-sm">
+              <thead className="bg-graphite/5 text-graphite/70 text-right border-b border-graphite/10">
+                <tr>
+                  <th className="px-4 py-2.5 font-semibold">الصنف</th>
+                  <th className="px-4 py-2.5 font-semibold">المهمة / المستودع</th>
+                  <th className="px-4 py-2.5 font-semibold">النظري</th>
+                  <th className="px-4 py-2.5 font-semibold">المجرود</th>
+                  <th className="px-4 py-2.5 font-semibold">الفرق</th>
+                  <th className="px-4 py-2.5 font-semibold">الأثر المالي</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-graphite/10">
+                {analytics.topVariances.map((v, idx) => (
+                  <tr key={`${v.taskId}-${v.barcode}-${idx}`} className="hover:bg-graphite/5 transition-colors">
+                    <td className="px-4 py-2.5">
+                      <div className="font-semibold text-ink">{v.name}</div>
+                      <div className="font-mono text-xs text-graphite/60">{v.barcode}</div>
+                    </td>
+                    <td className="px-4 py-2.5 text-xs text-graphite/80">
+                      <span className="font-mono font-semibold text-ink">{v.taskNumber}</span>
+                      <span className="mx-1.5 text-graphite/35">·</span>
+                      <span>{v.warehouseName}</span>
+                    </td>
+                    <td className="px-4 py-2.5 font-mono tabular-nums">{v.systemQty.toLocaleString("en-US")}</td>
+                    <td className="px-4 py-2.5 font-mono tabular-nums font-semibold">{v.countedQty.toLocaleString("en-US")}</td>
+                    <td
+                      className={`px-4 py-2.5 font-mono tabular-nums font-bold ${
+                        v.varianceQty < 0 ? "text-warn" : "text-signal"
+                      }`}
+                    >
+                      {v.varianceQty > 0 ? `+${v.varianceQty.toLocaleString("en-US")}` : v.varianceQty.toLocaleString("en-US")}
+                    </td>
+                    <td className="px-4 py-2.5 font-mono tabular-nums text-xs">
+                      {v.varianceValue !== null
+                        ? v.varianceValue.toLocaleString("en-US", { maximumFractionDigits: 2 })
+                        : "—"}
+                    </td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
       <div>
         <div className="flex items-center justify-between mb-4">
           <h2 className="font-display text-lg font-bold text-ink">آخر مهام الجرد</h2>
@@ -110,6 +248,7 @@ export default function DashboardHome() {
                 <th className="px-4 py-2.5 font-semibold">رقم المهمة</th>
                 <th className="px-4 py-2.5 font-semibold">المستودع</th>
                 <th className="px-4 py-2.5 font-semibold">الموظفون</th>
+                <th className="px-4 py-2.5 font-semibold">نسبة الإنجاز</th>
                 <th className="px-4 py-2.5 font-semibold">الحالة</th>
               </tr>
             </thead>
@@ -120,6 +259,7 @@ export default function DashboardHome() {
                     <td className="px-4 py-3"><div className="h-4 w-20 bg-graphite/10 rounded-sm" /></td>
                     <td className="px-4 py-3"><div className="h-4 w-28 bg-graphite/10 rounded-sm" /></td>
                     <td className="px-4 py-3"><div className="h-4 w-36 bg-graphite/10 rounded-sm" /></td>
+                    <td className="px-4 py-3"><div className="h-4 w-24 bg-graphite/10 rounded-sm" /></td>
                     <td className="px-4 py-3"><div className="h-5 w-20 bg-graphite/10 rounded-sm" /></td>
                   </tr>
                 ))}
@@ -132,6 +272,11 @@ export default function DashboardHome() {
                     <td className="px-4 py-2.5 text-graphite/80">
                       {t.assignees?.map((a: any) => a.user?.name).filter(Boolean).join("، ") || "—"}
                     </td>
+                    <td className="px-4 py-2.5 font-mono text-xs tabular-nums text-graphite/75">
+                      {Number(t.scopedItemsCount) > 0
+                        ? `${Number(t.progressPct || 0)}% (${Number(t.countedItemsCount || 0)}/${Number(t.scopedItemsCount)})`
+                        : "—"}
+                    </td>
                     <td className="px-4 py-2.5">
                       <StatusBadge status={t.status} />
                     </td>
@@ -140,7 +285,7 @@ export default function DashboardHome() {
 
               {!loading && tasks.length === 0 && (
                 <tr>
-                  <td colSpan={4} className="px-4 py-8 text-center text-graphite/55 text-sm">
+                  <td colSpan={5} className="px-4 py-8 text-center text-graphite/55 text-sm">
                     لا توجد مهام جرد بعد.{" "}
                     <Link to="/tasks" className="text-signal font-semibold hover:underline">
                       إسناد أول مهمة

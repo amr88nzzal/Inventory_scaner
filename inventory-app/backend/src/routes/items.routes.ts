@@ -51,6 +51,67 @@ router.get("/", async (req, res) => {
   res.json(items);
 });
 
+router.get("/export", requireRole("ADMIN", "REVIEWER"), async (req, res) => {
+  const items = await prisma.item.findMany({
+    where: { companyId: req.auth!.companyId },
+    include: { units: true, warehouse: warehouseSelect },
+    orderBy: { name: "asc" },
+  });
+
+  const escapeCsv = (val: unknown) => {
+    const str = String(val ?? "");
+    const safe = /^[=+\-@\t\r]/.test(str) ? `'${str}` : str;
+    return `"${safe.replace(/"/g, '""')}"`;
+  };
+
+  const headers = [
+    "الباركود",
+    "الاسم",
+    "المورد",
+    "المجموعة/الفئة",
+    "الرصيد النظري",
+    "الوحدة الأساسية",
+    "رمز المادة",
+    "وحدة التعبئة",
+    "معامل التعبئة",
+    "باركود التعبئة",
+    "وحدة التعبئة 2",
+    "معامل التعبئة 2",
+    "باركود التعبئة 2",
+    "السعر",
+    "المستودع",
+  ];
+
+  const rows = items.map((it) => {
+    const baseUnit = it.units.find((u) => u.isBase) || it.units[0];
+    const extraUnits = it.units.filter((u) => u.id !== baseUnit?.id);
+    const u1 = extraUnits[0];
+    const u2 = extraUnits[1];
+    return [
+      escapeCsv(it.barcode),
+      escapeCsv(it.name),
+      escapeCsv(it.supplier ?? ""),
+      escapeCsv(it.category ?? ""),
+      Number(it.systemQty ?? 0),
+      escapeCsv(baseUnit?.unitName || "قطعة"),
+      escapeCsv(it.itemCode ?? ""),
+      escapeCsv(u1?.unitName ?? ""),
+      u1 ? Number(u1.qtyPerUnit) : "",
+      escapeCsv(u1?.barcode ?? ""),
+      escapeCsv(u2?.unitName ?? ""),
+      u2 ? Number(u2.qtyPerUnit) : "",
+      escapeCsv(u2?.barcode ?? ""),
+      it.price !== null && it.price !== undefined ? Number(it.price) : "",
+      escapeCsv(it.warehouse?.name ?? ""),
+    ].join(";");
+  });
+
+  const csv = `\uFEFF${headers.map(escapeCsv).join(";")}\n${rows.join("\n")}`;
+  res.setHeader("Content-Type", "text/csv; charset=utf-8");
+  res.setHeader("Content-Disposition", 'attachment; filename="items-catalog.csv"');
+  res.send(Buffer.from(csv, "utf8"));
+});
+
 router.get("/search", async (req, res) => {
   const q = String(req.query.q || "").trim();
   if (!q) return res.json([]);

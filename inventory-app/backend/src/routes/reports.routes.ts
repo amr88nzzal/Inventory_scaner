@@ -487,6 +487,99 @@ router.get("/audit-reports", requireAuth, requireRole("ADMIN", "REVIEWER"), asyn
   res.json(payload);
 });
 
+// Dashboard analytics: stock valuation, overall audit accuracy %, and top variances
+router.get("/dashboard-analytics", requireAuth, requireRole("ADMIN", "REVIEWER"), async (req, res) => {
+  const companyId = req.auth!.companyId;
+
+  const [items, tasks] = await Promise.all([
+    prisma.item.findMany({
+      where: { companyId },
+      select: { id: true, name: true, barcode: true, systemQty: true, price: true, warehouseId: true },
+    }),
+    prisma.auditTask.findMany({
+      where: { companyId },
+      include: {
+        warehouse: { select: { id: true, name: true } },
+        auditRecords: {
+          include: {
+            item: { select: { id: true, name: true, barcode: true, systemQty: true, price: true, recountTolerancePct: true } },
+          },
+        },
+      },
+      orderBy: { startTime: "desc" },
+      take: 20,
+    }),
+  ]);
+
+  let totalInventoryValue = 0;
+  let pricedItemsCount = 0;
+  for (const it of items) {
+    if (it.price !== null && it.price !== undefined) {
+      totalInventoryValue += (Number(it.systemQty) || 0) * Number(it.price);
+      pricedItemsCount += 1;
+    }
+  }
+
+  let auditedItemsCount = 0;
+  let matchedItemsCount = 0;
+  let totalVarianceValue = 0;
+  const topVarianceCandidates: Array<{
+    taskId: string;
+    taskNumber: string;
+    warehouseName: string;
+    barcode: string;
+    name: string;
+    systemQty: number;
+    countedQty: number;
+    varianceQty: number;
+    varianceValue: number | null;
+  }> = [];
+
+  for (const task of tasks) {
+    if (task.auditRecords.length === 0) continue;
+    const { summary } = buildTaskAuditReportData(task, task.auditRecords);
+    for (const s of summary) {
+      auditedItemsCount += 1;
+      if (!s.flaggedForRecount) matchedItemsCount += 1;
+      if (s.varianceValue !== null && s.varianceValue !== undefined) {
+        totalVarianceValue += Number(s.varianceValue);
+      }
+      if (s.varianceQty !== 0) {
+        topVarianceCandidates.push({
+          taskId: task.id,
+          taskNumber: task.taskNumber,
+          warehouseName: task.warehouse?.name || "—",
+          barcode: s.barcode,
+          name: s.name,
+          systemQty: s.systemQty,
+          countedQty: s.countedQty,
+          varianceQty: s.varianceQty,
+          varianceValue: s.varianceValue,
+        });
+      }
+    }
+  }
+
+  topVarianceCandidates.sort(
+    (a, b) =>
+      Math.abs(b.varianceValue ?? b.varianceQty) - Math.abs(a.varianceValue ?? a.varianceQty)
+  );
+
+  const accuracyPct =
+    auditedItemsCount > 0 ? Math.round((matchedItemsCount / auditedItemsCount) * 1000) / 10 : null;
+
+  res.json({
+    totalInventoryValue: Math.round(totalInventoryValue * 100) / 100,
+    pricedItemsCount,
+    totalItemsCount: items.length,
+    accuracyPct,
+    auditedItemsCount,
+    matchedItemsCount,
+    totalVarianceValue: Math.round(totalVarianceValue * 100) / 100,
+    topVariances: topVarianceCandidates.slice(0, 6),
+  });
+});
+
 // Full live/completed audit report preview for a specific task (including unscanned items)
 router.get("/audit-reports/:taskId", requireAuth, requireRole("ADMIN", "REVIEWER"), async (req, res) => {
   const companyId = req.auth!.companyId;
@@ -634,6 +727,44 @@ router.post("/audit-reports/:taskId/settle", requireAuth, requireRole("ADMIN"), 
   });
 
   res.json(result);
+});
+
+// Request recount: moves task status back to NEEDS_RECOUNT and notifies assigned employees
+router.post("/audit-reports/:taskId/request-recount", requireAuth, requireRole("ADMIN", "REVIEWER"), async (req, res) => {
+  const companyId = req.auth!.companyId;
+  const note = typeof req.body?.note === "string" ? req.body.note.trim() : "";
+
+  const task = await prisma.auditTask.findFirst({
+    where: { id: req.params.taskId, companyId },
+    include: {
+      assignees: { select: { userId: true } },
+      auditRecords: { include: { item: true } },
+    },
+  });
+  if (!task) return res.status(404).json({ error: "المهمة غير موجودة" });
+  if (task.settledAt) {
+    return res.status(409).json({ error: "لا يمكن طلب إعادة عد لمهمة تمت تسوية أرصدتها مسبقاً" });
+  }
+
+  const { summary } = buildTaskAuditReportData(task, task.auditRecords);
+  const flaggedCount = summary.filter((s) => s.flaggedForRecount).length;
+
+  const updatedTask = await prisma.auditTask.update({
+    where: { id: task.id },
+    data: { status: "NEEDS_RECOUNT" },
+  });
+
+  const assigneeIds = task.assignees.map((a) => a.userId);
+  if (assigneeIds.length > 0) {
+    await notifyUsers(
+      assigneeIds,
+      "مطلوب إعادة عد الأصناف",
+      `المهمة ${task.taskNumber} تحتاج إعادة عد (${flaggedCount} صنف يتجاوز حد التفاوت)${note ? `: ${note}` : ""}`,
+      { taskId: task.id }
+    );
+  }
+
+  res.json({ task: updatedTask, flaggedCount });
 });
 
 // Export live or completed audit report as Excel (.xlsx) or CSV (.csv with UTF-8 BOM)

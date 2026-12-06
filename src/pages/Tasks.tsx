@@ -1,11 +1,11 @@
-import React, { useCallback, useEffect, useState } from "react";
-import { CloudUpload, Download, FileSpreadsheet, MapPin, Plus, ScanBarcode, WifiOff, X, ZoomIn } from "lucide-react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
+import { AlertTriangle, CloudUpload, Download, FileSpreadsheet, Layers, MapPin, PackageX, Plus, ScanBarcode, Volume2, VolumeX, WifiOff, X, ZoomIn } from "lucide-react";
 import { api } from "../lib/api";
 import { StatusBadge } from "./DashboardHome";
 import { useAuth } from "../context/AuthContext";
 import CameraScanner from "../components/CameraScanner";
 import PhotoPreviewModal, { PhotoPreviewItem } from "../components/PhotoPreviewModal";
-import { playSuccessBeep, playErrorBeep } from "../lib/audio";
+import { isScannerFeedbackEnabled, playErrorBeep, playSuccessBeep, setScannerFeedbackEnabled } from "../lib/audio";
 import { compressImageFile } from "../lib/imageCompression";
 import { evaluateQuantityExpression, normalizeNumericExpressionInput } from "../lib/mathExpr";
 import {
@@ -160,6 +160,24 @@ export default function Tasks() {
                           {t.assignees?.map((a: any) => a.user?.name).filter(Boolean).join("، ") || "لم يعين أحد"}
                         </span>
                       </div>
+                      {Number(t.scopedItemsCount) > 0 && (
+                        <div className="pt-1 max-w-md">
+                          <div className="flex items-center justify-between text-[11px] text-graphite/70 mb-1 font-mono tabular-nums">
+                            <span>
+                              نسبة الإنجاز: {Number(t.countedItemsCount || 0).toLocaleString("en-US")} / {Number(t.scopedItemsCount).toLocaleString("en-US")} صنف
+                            </span>
+                            <span className="font-bold text-ink">{Number(t.progressPct || 0)}%</span>
+                          </div>
+                          <div className="h-1.5 w-full bg-graphite/10 rounded-xs overflow-hidden">
+                            <div
+                              className={`h-full transition-all ${
+                                t.status === "NEEDS_RECOUNT" ? "bg-warn" : Number(t.progressPct) >= 100 ? "bg-good" : "bg-signal"
+                              }`}
+                              style={{ width: `${Math.min(100, Number(t.progressPct || 0))}%` }}
+                            />
+                          </div>
+                        </div>
+                      )}
                     </div>
                   </div>
 
@@ -686,6 +704,21 @@ function AuditCounterModal({
     totalQtyInBaseUnits: 0,
   });
   const [photoPreview, setPhotoPreview] = useState<{ items: PhotoPreviewItem[]; initialIndex: number } | null>(null);
+  const [soundEnabled, setSoundEnabled] = useState<boolean>(() => isScannerFeedbackEnabled());
+  const [counterTab, setCounterTab] = useState<"movements" | "consolidated" | "unscanned" | "recount">(
+    task.status === "NEEDS_RECOUNT" ? "recount" : "movements"
+  );
+  const [taskSummary, setTaskSummary] = useState<{
+    blindCount: boolean;
+    totalRecordsCount: number;
+    totalScopedItems: number;
+    countedScopedItems: number;
+    unscannedCount: number;
+    progressPct: number;
+    consolidated: any[];
+    recountItems: any[];
+    unscannedItems: any[];
+  } | null>(null);
 
   function openScanPhotoPreview(targetRecord: any) {
     const withPhotos = recentScans.filter((s) => Boolean(s?.photoUrl));
@@ -846,6 +879,17 @@ function AuditCounterModal({
     [task.id, scanPage, scanPageSize, debouncedTableSearch, scanLocationFilter]
   );
 
+  const loadSummary = useCallback(async () => {
+    try {
+      const data = await api.getTaskSummary(task.id);
+      if (data && typeof data === "object") {
+        setTaskSummary(data);
+      }
+    } catch {
+      // ignore summary fetch failures while offline
+    }
+  }, [task.id]);
+
   const syncQueuedScans = useCallback(async () => {
     const queue = getTaskOfflineQueue(task.id);
     if (queue.length === 0 || (typeof navigator !== "undefined" && !navigator.onLine)) return;
@@ -872,6 +916,7 @@ function AuditCounterModal({
       } else {
         await loadRecent(1);
       }
+      void loadSummary();
       onScanDone();
       setMessage({
         type: "success",
@@ -885,11 +930,15 @@ function AuditCounterModal({
     } finally {
       setSyncingOffline(false);
     }
-  }, [task.id, refreshOfflineQueue, loadRecent, onScanDone, scanPage]);
+  }, [task.id, refreshOfflineQueue, loadRecent, loadSummary, onScanDone, scanPage]);
 
   useEffect(() => {
     void loadRecent();
   }, [loadRecent]);
+
+  useEffect(() => {
+    void loadSummary();
+  }, [loadSummary]);
 
   useEffect(() => {
     refreshOfflineQueue();
@@ -1186,6 +1235,7 @@ function AuditCounterModal({
         } else {
           void loadRecent(1);
         }
+        void loadSummary();
         onScanDone();
       }
 
@@ -1281,6 +1331,7 @@ function AuditCounterModal({
       setPendingPhotoUrl("");
       setPendingPhotoBarcodeUrl("");
       loadRecent();
+      void loadSummary();
       onScanDone();
       setTimeout(() => inputRef.current?.focus(), 100);
     } catch (err: any) {
@@ -1300,6 +1351,7 @@ function AuditCounterModal({
     try {
       await api.updateScanRecord(sc.id, { qtyInUnit: newQty });
       loadRecent();
+      void loadSummary();
       onScanDone();
     } catch (err: any) {
       setMessage({ type: "error", text: "فشل التحديث: " + (err.message || "") });
@@ -1325,6 +1377,7 @@ function AuditCounterModal({
         setEditingScan(null);
       }
       loadRecent();
+      void loadSummary();
       onScanDone();
     } catch (err: any) {
       setMessage({ type: "error", text: "فشل الحذف: " + (err.message || "") });
@@ -1372,6 +1425,7 @@ function AuditCounterModal({
       setMessage({ type: "success", text: `✅ تم تعديل بيانات قراءة الصنف (${editingScan.item?.name || "الصنف"}) بنجاح!` });
       setEditingScan(null);
       loadRecent();
+      void loadSummary();
       onScanDone();
       setTimeout(() => inputRef.current?.focus(), 100);
     } catch (err: any) {
@@ -1459,6 +1513,24 @@ function AuditCounterModal({
         </div>
 
         <div className="flex items-center gap-2">
+          <button
+            type="button"
+            onClick={() => {
+              const next = !soundEnabled;
+              setSoundEnabled(next);
+              setScannerFeedbackEnabled(next);
+            }}
+            className={`text-xs px-2.5 py-1.5 rounded-sm flex items-center gap-1 font-semibold border cursor-pointer transition-colors ${
+              soundEnabled
+                ? "bg-white/10 hover:bg-white/20 text-white border-white/15"
+                : "bg-warn/20 hover:bg-warn/30 text-white border-warn/40"
+            }`}
+            title={soundEnabled ? "كتم صوت واهتزاز المسح" : "تفعيل صوت واهتزاز المسح"}
+          >
+            {soundEnabled ? <Volume2 className="w-3.5 h-3.5" /> : <VolumeX className="w-3.5 h-3.5" />}
+            <span className="hidden sm:inline">{soundEnabled ? "الصوت مفعّل" : "صامت"}</span>
+          </button>
+
           {/* Toggle Warehouse & Shelf details button (Especially useful for mobile) */}
           <button
             type="button"
@@ -1502,6 +1574,41 @@ function AuditCounterModal({
           </div>
         )}
       </div>
+
+      {/* Live Audit Progress Strip */}
+      {taskSummary && taskSummary.totalScopedItems > 0 && (
+        <div className="bg-white border-b border-graphite/15 px-4 md:px-6 py-2 shrink-0">
+          <div className="max-w-7xl mx-auto flex flex-wrap items-center justify-between gap-3 text-xs">
+            <div className="flex items-center gap-3 font-mono tabular-nums">
+              <span className="font-sans font-semibold text-ink">
+                تقدم الجرد: {taskSummary.countedScopedItems.toLocaleString("en-US")} / {taskSummary.totalScopedItems.toLocaleString("en-US")} صنف
+              </span>
+              <span className="font-bold text-signal">{taskSummary.progressPct}%</span>
+              {taskSummary.unscannedCount > 0 && (
+                <button
+                  type="button"
+                  onClick={() => setCounterTab("unscanned")}
+                  className="font-sans text-warn hover:underline font-semibold cursor-pointer"
+                >
+                  متبقي {taskSummary.unscannedCount.toLocaleString("en-US")} صنف
+                </button>
+              )}
+            </div>
+            <div className="w-full sm:w-56 h-2 bg-graphite/10 rounded-xs overflow-hidden">
+              <div
+                className={`h-full transition-all ${
+                  task.status === "NEEDS_RECOUNT"
+                    ? "bg-warn"
+                    : taskSummary.progressPct >= 100
+                    ? "bg-good"
+                    : "bg-signal"
+                }`}
+                style={{ width: `${taskSummary.progressPct}%` }}
+              />
+            </div>
+          </div>
+        </div>
+      )}
 
       {/* Main Body */}
       <div className="flex-1 overflow-y-auto p-3 md:p-6 space-y-4 max-w-7xl mx-auto w-full">
@@ -1655,6 +1762,7 @@ function AuditCounterModal({
                   } else {
                     void loadRecent(1);
                   }
+                  void loadSummary();
                   refreshOfflineQueue();
                   onScanDone();
                 }}
@@ -1821,6 +1929,28 @@ function AuditCounterModal({
                     تغيير
                   </button>
                 </div>
+
+                {/* Duplicate-scan / previously-counted context */}
+                {(() => {
+                  const prev = taskSummary?.consolidated?.find(
+                    (c: any) =>
+                      (c.itemId && c.itemId === selectedItem.id) ||
+                      c.barcode === selectedItem.barcode
+                  );
+                  if (!prev) return null;
+                  const shelfMatch = prev.locationsBreakdown?.find(
+                    (lb: any) => lb.location === activeLocation
+                  );
+                  return (
+                    <div className="bg-signal/8 border border-signal/25 text-ink px-2.5 py-1.5 rounded-sm text-[11px] flex flex-wrap items-center justify-between gap-2">
+                      <span className="font-semibold">
+                        تنبيه تكرار: تم جرد <strong className="font-mono text-signal">{Number(prev.totalQtyInBaseUnits).toLocaleString("en-US")}</strong> بالوحدة الأساسية مسبقاً ({prev.scanCount} حركة
+                        {shelfMatch ? `، منها ${Number(shelfMatch.qty).toLocaleString("en-US")} على ${activeLocation}` : ""}).
+                      </span>
+                      <span className="text-graphite/65">الإضافة الجديدة ستُجمع إلى الرصيد الحالي</span>
+                    </div>
+                  );
+                })()}
 
                 {/* Quick 1-tap unit switchers when item defines multiple units (e.g. عبوة vs صندوق) */}
                 {Array.isArray(selectedItem.units) && selectedItem.units.length > 1 && (
@@ -2109,7 +2239,210 @@ function AuditCounterModal({
           </div>
         )}
 
+        {/* Audit Views: Segmented Tab Switcher (Movements / Consolidated / Unscanned / Recount) */}
+        <div className="flex flex-wrap items-center gap-1 bg-white border border-graphite/20 p-1 rounded-sm w-fit">
+          <button
+            type="button"
+            onClick={() => setCounterTab("movements")}
+            className={`px-3 py-1.5 rounded-sm text-xs font-semibold cursor-pointer transition-colors ${
+              counterTab === "movements" ? "bg-ink text-paper" : "text-graphite hover:text-ink"
+            }`}
+          >
+            الحركات المنفذة ({scanMeta.totalCount.toLocaleString("en-US")})
+          </button>
+          <button
+            type="button"
+            onClick={() => setCounterTab("consolidated")}
+            className={`px-3 py-1.5 rounded-sm text-xs font-semibold cursor-pointer transition-colors inline-flex items-center gap-1.5 ${
+              counterTab === "consolidated" ? "bg-ink text-paper" : "text-graphite hover:text-ink"
+            }`}
+          >
+            <Layers className="w-3.5 h-3.5" />
+            <span>ملخص حسب الصنف ({(taskSummary?.consolidated?.length ?? 0).toLocaleString("en-US")})</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setCounterTab("unscanned")}
+            className={`px-3 py-1.5 rounded-sm text-xs font-semibold cursor-pointer transition-colors inline-flex items-center gap-1.5 ${
+              counterTab === "unscanned" ? "bg-ink text-paper" : "text-graphite hover:text-ink"
+            }`}
+          >
+            <PackageX className="w-3.5 h-3.5" />
+            <span>المتبقي لم يُجرد ({(taskSummary?.unscannedCount ?? 0).toLocaleString("en-US")})</span>
+          </button>
+          {(task.status === "NEEDS_RECOUNT" || (taskSummary?.recountItems?.length ?? 0) > 0) && (
+            <button
+              type="button"
+              onClick={() => setCounterTab("recount")}
+              className={`px-3 py-1.5 rounded-sm text-xs font-semibold cursor-pointer transition-colors inline-flex items-center gap-1.5 ${
+                counterTab === "recount" ? "bg-warn text-paper" : "text-warn hover:bg-warn/10"
+              }`}
+            >
+              <AlertTriangle className="w-3.5 h-3.5" />
+              <span>مطلوب إعادة عدها ({(taskSummary?.recountItems?.length ?? 0).toLocaleString("en-US")})</span>
+            </button>
+          )}
+        </div>
+
+        {/* Consolidated / Unscanned / Recount View */}
+        {counterTab !== "movements" && (
+          <div className="bg-white border border-graphite/20 rounded-sm shadow-md overflow-hidden">
+            <div className="bg-graphite/5 px-4 py-2.5 border-b border-graphite/15 flex flex-wrap items-center justify-between gap-3">
+              <h3 className="font-bold text-ink text-xs md:text-sm">
+                {counterTab === "consolidated" && "ملخص إجمالي الكميات المجرودة لكل صنف"}
+                {counterTab === "unscanned" && "الأصناف المتبقية ضمن نطاق المهمة (لم تُجرد بعد)"}
+                {counterTab === "recount" && "أصناف تتجاوز نسبة التفاوت — مطلوب إعادة عدها والتحقق منها"}
+              </h3>
+              <input
+                type="text"
+                placeholder="تصفية بالاسم أو الباركود..."
+                value={tableSearchQuery}
+                onChange={(e) => setTableSearchQuery(e.target.value)}
+                className="bg-white border border-graphite/30 rounded px-2.5 py-1 text-xs w-52 sm:w-64 focus:border-signal focus:outline-none"
+              />
+            </div>
+
+            {counterTab === "unscanned" ? (
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs text-right">
+                  <thead className="bg-paper text-graphite/70 font-bold border-b border-graphite/15">
+                    <tr>
+                      <th className="py-2.5 px-4">الصنف</th>
+                      <th className="py-2.5 px-4">الباركود</th>
+                      <th className="py-2.5 px-4">الفئة / المورد</th>
+                      {!taskSummary?.blindCount && <th className="py-2.5 px-4">الرصيد النظري</th>}
+                      <th className="py-2.5 px-4 text-center">إجراء سريع</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-graphite/10">
+                    {(taskSummary?.unscannedItems || [])
+                      .filter((it: any) => {
+                        const q = tableSearchQuery.trim().toLowerCase();
+                        if (!q) return true;
+                        return (
+                          (it.name || "").toLowerCase().includes(q) ||
+                          (it.barcode || "").toLowerCase().includes(q) ||
+                          (it.itemCode || "").toLowerCase().includes(q)
+                        );
+                      })
+                      .slice(0, 200)
+                      .map((it: any) => (
+                        <tr key={it.id} className="hover:bg-signal/5">
+                          <td className="py-2.5 px-4 font-bold text-ink">{it.name}</td>
+                          <td className="py-2.5 px-4 font-mono text-graphite/80">{it.barcode}</td>
+                          <td className="py-2.5 px-4 text-graphite/65">
+                            {[it.category, it.supplier].filter(Boolean).join(" · ") || "—"}
+                          </td>
+                          {!taskSummary?.blindCount && (
+                            <td className="py-2.5 px-4 font-mono tabular-nums">
+                              {Number(it.systemQty ?? 0).toLocaleString("en-US")}
+                            </td>
+                          )}
+                          <td className="py-2.5 px-4 text-center">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setQuery(it.barcode);
+                                applySelectedItem(it, it.barcode);
+                                setSearchResults([]);
+                                focusAndSelectQty();
+                              }}
+                              className="bg-signal hover:bg-ink text-paper px-3 py-1 rounded-sm text-xs font-semibold cursor-pointer transition-colors"
+                            >
+                              اختيار للجرد
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    {(taskSummary?.unscannedItems || []).length === 0 && (
+                      <tr>
+                        <td colSpan={5} className="py-10 text-center text-good font-semibold">
+                          تم جرد جميع الأصناف المدرجة في نطاق هذه المهمة.
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            ) : (
+              <div className="overflow-x-auto">
+                <table className="w-full text-xs text-right">
+                  <thead className="bg-paper text-graphite/70 font-bold border-b border-graphite/15">
+                    <tr>
+                      <th className="py-2.5 px-4">الصنف</th>
+                      <th className="py-2.5 px-4">الباركود</th>
+                      <th className="py-2.5 px-4">إجمالي المجرود (أساسية)</th>
+                      <th className="py-2.5 px-4">توزيع المواقع</th>
+                      {!taskSummary?.blindCount && <th className="py-2.5 px-4">النظري / الفرق</th>}
+                      <th className="py-2.5 px-4 text-center">إجراء</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-graphite/10">
+                    {(counterTab === "recount" ? taskSummary?.recountItems || [] : taskSummary?.consolidated || [])
+                      .filter((c: any) => {
+                        const q = tableSearchQuery.trim().toLowerCase();
+                        if (!q) return true;
+                        return (
+                          (c.name || "").toLowerCase().includes(q) ||
+                          (c.barcode || "").toLowerCase().includes(q) ||
+                          (c.itemCode || "").toLowerCase().includes(q)
+                        );
+                      })
+                      .map((c: any, idx: number) => (
+                        <tr key={`${c.itemId || c.barcode}-${idx}`} className={c.flaggedForRecount ? "bg-warn/5" : "hover:bg-signal/5"}>
+                          <td className="py-2.5 px-4 font-bold text-ink">
+                            <div>{c.name}</div>
+                            <div className="text-[11px] font-normal text-graphite/55">{c.scanCount} حركة</div>
+                          </td>
+                          <td className="py-2.5 px-4 font-mono text-graphite/80">{c.barcode}</td>
+                          <td className="py-2.5 px-4 font-mono font-bold text-signal tabular-nums">
+                            {Number(c.totalQtyInBaseUnits).toLocaleString("en-US")}
+                          </td>
+                          <td className="py-2.5 px-4 text-graphite/70">
+                            {(c.locationsBreakdown || [])
+                              .map((lb: any) => `${lb.location}: ${Number(lb.qty).toLocaleString("en-US")}`)
+                              .join(" · ")}
+                          </td>
+                          {!taskSummary?.blindCount && (
+                            <td className="py-2.5 px-4 font-mono tabular-nums">
+                              <span>{Number(c.systemQty ?? 0).toLocaleString("en-US")}</span>
+                              <span className={`mr-1 font-bold ${Number(c.varianceQty) === 0 ? "text-good" : "text-warn"}`}>
+                                ({Number(c.varianceQty) > 0 ? `+${c.varianceQty}` : c.varianceQty})
+                              </span>
+                            </td>
+                          )}
+                          <td className="py-2.5 px-4 text-center">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setTableSearchQuery(c.barcode);
+                                setCounterTab("movements");
+                              }}
+                              className="border border-graphite/25 hover:border-signal text-ink px-2.5 py-1 rounded-sm text-xs font-semibold cursor-pointer"
+                            >
+                              عرض حركاته
+                            </button>
+                          </td>
+                        </tr>
+                      ))}
+                    {(counterTab === "recount" ? taskSummary?.recountItems || [] : taskSummary?.consolidated || []).length === 0 && (
+                      <tr>
+                        <td colSpan={6} className="py-10 text-center text-graphite/50">
+                          {counterTab === "recount"
+                            ? "لا توجد أصناف تتجاوز حد التفاوت حالياً."
+                            : "لا توجد أصناف مجرودة بعد."}
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
+            )}
+          </div>
+        )}
+
         {/* Audit Record Items List (All movements with server-side search & pagination) */}
+        {counterTab === "movements" && (
         <div className="bg-white border border-graphite/20 rounded-sm shadow-md overflow-hidden">
           <div className="bg-graphite/5 px-4 py-2.5 border-b border-graphite/15 flex flex-wrap items-center justify-between gap-3">
             <div className="flex flex-wrap items-center gap-2">
@@ -2591,6 +2924,7 @@ function AuditCounterModal({
             </div>
           )}
         </div>
+        )}
       </div>
 
       {/* Bottom Actions Bar: Finish Audit (Temporary or Final) */}
@@ -2664,6 +2998,12 @@ function AuditCounterModal({
                 </span>
               </div>
             </div>
+
+            {taskSummary && taskSummary.unscannedCount > 0 && (
+              <div className="bg-warn/10 border border-warn/25 rounded-sm p-2.5 text-xs text-warn font-semibold">
+                تنبيه: لا يزال هناك {taskSummary.unscannedCount.toLocaleString("en-US")} صنف في نطاق المهمة لم يُجرد بعد ({taskSummary.progressPct}% مكتمل).
+              </div>
+            )}
 
             <p className="text-xs text-graphite/70 leading-relaxed font-medium">
               عند التأكيد، ستتحول حالة المهمة إلى <span className="font-bold text-warn">[قيد المراجعة]</span> وسيتم إرسال كافة القراءات المخزنة مباشرة لمسؤول النظام للمطابقة والاعتماد النهائي.
